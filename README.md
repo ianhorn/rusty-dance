@@ -1,2 +1,2 @@
 # rusty-dance
-A music dance routine compiler written in Rust.
+A dance music routine compiler written in Rust.
