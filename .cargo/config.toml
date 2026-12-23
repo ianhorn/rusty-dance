@@ -1,0 +1,5 @@
+# signalsmith-stretch generates C bindings at build time and needs clang's own
+# headers. Adjust the version number if you upgrade LLVM.
+[env]
+LIBCLANG_PATH = "C:/Program Files/LLVM/bin"
+BINDGEN_EXTRA_CLANG_ARGS = "'-isystemC:/Program Files/LLVM/lib/clang/23/include'"

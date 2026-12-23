@@ -1,0 +1,24 @@
+[package]
+name = "rusty-dance"
+version = "0.1.0"
+edition = "2024"
+# `cargo run` is the command line; the window is `cargo run --bin rusty-dance-gui`.
+default-run = "rusty-dance"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+eframe = "0.38"
+hound = "3.5.1"
+mp3lame-encoder = "0.3"
+rfd = "0.18"
+rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
+rustfft = "6.4.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+signalsmith-stretch = "0.1.3"
+symphonia = { version = "0.6", features = ["all"] }
+
+# Audio processing is painfully slow unoptimised, even while developing.
+[profile.dev]
+opt-level = 2

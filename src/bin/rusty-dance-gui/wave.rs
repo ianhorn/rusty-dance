@@ -1,0 +1,122 @@
+//! A track's waveform: drag across it to choose a stretch, click to play from
+//! a point.
+
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+
+/// The quietest and loudest sample in each of a few thousand slices.
+pub struct Peaks(Vec<[f32; 2]>);
+
+impl Peaks {
+    pub fn of(samples: &[f32]) -> Peaks {
+        const SLICES: usize = 4000;
+        let per = samples.len().div_ceil(SLICES).max(1);
+        Peaks(
+            samples
+                .chunks(per)
+                .map(|c| c.iter().fold([0.0f32, 0.0], |[lo, hi], s| [lo.min(*s), hi.max(*s)]))
+                .collect(),
+        )
+    }
+
+    /// The range over a fraction `a..b` of the track.
+    fn over(&self, a: f32, b: f32) -> [f32; 2] {
+        let n = self.0.len();
+        let first = ((a * n as f32) as usize).min(n.saturating_sub(1));
+        let last = ((b * n as f32).ceil() as usize).clamp(first + 1, n.max(first + 1));
+        self.0.get(first..last.min(n)).unwrap_or_default().iter().fold([0.0, 0.0], |[lo, hi], [l, h]| [lo.min(*l), hi.max(*h)])
+    }
+}
+
+#[derive(Default)]
+pub struct Picked {
+    /// A stretch dragged across, while dragging and when let go.
+    pub dragged: Option<(f64, f64)>,
+    /// Let go after a drag.
+    pub done: bool,
+    /// Clicked without dragging, at this time.
+    pub clicked: Option<f64>,
+}
+
+/// Draws the waveform of a track `seconds` long, the `chosen` stretch
+/// highlighted and the playhead at `playing`.
+pub fn show(
+    ui: &mut egui::Ui,
+    peaks: &Peaks,
+    seconds: f64,
+    chosen: Option<(f64, f64)>,
+    playing: Option<f64>,
+    height: f32,
+) -> Picked {
+    let size = Vec2::new(ui.available_width().max(100.0), height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let visuals = ui.visuals();
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, visuals.extreme_bg_color);
+
+    let seconds = seconds.max(0.001);
+    let x_of = |t: f64| rect.left() + (t / seconds).clamp(0.0, 1.0) as f32 * rect.width();
+    let t_of = |x: f32| ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * seconds;
+
+    if let Some((a, b)) = chosen {
+        let span = Rect::from_x_y_ranges(x_of(a)..=x_of(b), rect.y_range());
+        painter.rect_filled(span, 0.0, visuals.selection.bg_fill.gamma_multiply(0.45));
+    }
+
+    // A tick every 30 seconds, labelled each minute.
+    let faint = visuals.weak_text_color();
+    let mut t = 30.0;
+    while t < seconds {
+        let x = x_of(t);
+        painter.line_segment([Pos2::new(x, rect.bottom() - 6.0), Pos2::new(x, rect.bottom())], Stroke::new(1.0, faint));
+        if (t as u32).is_multiple_of(60) {
+            painter.text(
+                Pos2::new(x + 2.0, rect.bottom() - 2.0),
+                egui::Align2::LEFT_BOTTOM,
+                format!("{}:00", t as u32 / 60),
+                egui::FontId::proportional(10.0),
+                faint,
+            );
+        }
+        t += 30.0;
+    }
+
+    let middle = rect.center().y;
+    let half = rect.height() / 2.0 - 2.0;
+    let wave = visuals.text_color().gamma_multiply(0.7);
+    let width = rect.width().max(1.0);
+    for px in 0..rect.width() as usize {
+        let (a, b) = (px as f32 / width, (px + 1) as f32 / width);
+        let [lo, hi] = peaks.over(a, b);
+        let x = rect.left() + px as f32 + 0.5;
+        let top = middle - hi.clamp(-1.0, 1.0) * half;
+        let bottom = (middle - lo.clamp(-1.0, 1.0) * half).max(top + 1.0);
+        painter.line_segment([Pos2::new(x, top), Pos2::new(x, bottom)], Stroke::new(1.0, wave));
+    }
+
+    if let Some(t) = playing {
+        let x = x_of(t);
+        painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(2.0, Color32::from_rgb(255, 140, 40)));
+    }
+
+    let mut picked = Picked::default();
+    let start_id = response.id.with("drag start");
+    if response.drag_started()
+        && let Some(p) = response.interact_pointer_pos()
+    {
+        ui.data_mut(|d| d.insert_temp(start_id, t_of(p.x)));
+    }
+    if (response.dragged() || response.drag_stopped())
+        && let (Some(start), Some(p)) = (ui.data(|d| d.get_temp::<f64>(start_id)), response.interact_pointer_pos())
+    {
+        let now = t_of(p.x);
+        picked.dragged = Some((start.min(now), start.max(now)));
+        picked.done = response.drag_stopped();
+    }
+    if response.clicked()
+        && let Some(p) = response.interact_pointer_pos()
+    {
+        picked.clicked = Some(t_of(p.x));
+    }
+    response.on_hover_cursor(egui::CursorIcon::Text);
+    picked
+}
