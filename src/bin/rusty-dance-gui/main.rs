@@ -32,7 +32,16 @@ fn main() -> eframe::Result {
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native("rusty-dance", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
+    eframe::run_native("rusty-dance", options, Box::new(|cc| {
+        // Always dark, whatever Windows is set to.
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        // The stock dark theme's text is a dim grey.
+        cc.egui_ctx.style_mut_of(egui::Theme::Dark, |style| {
+            style.visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::from_gray(205);
+            style.visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(225);
+        });
+        Ok(Box::new(App::new(&cc.egui_ctx)))
+    }))
 }
 
 fn root() -> &'static Path {
