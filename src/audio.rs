@@ -64,6 +64,58 @@ pub fn decode(path: &Path) -> Result<Audio> {
     Ok(out)
 }
 
+/// The same sound as stereo at [`RATE`], in step with what analyze.py splits.
+pub fn to_stereo(audio: &Audio) -> Vec<f32> {
+    let channels = audio.channels as usize;
+    let stereo: Vec<f32> = audio.samples.chunks_exact(channels).flat_map(|f| [f[0], f[1.min(channels - 1)]]).collect();
+    if audio.rate == RATE { stereo } else { resample(&stereo, audio.rate) }
+}
+
+/// Stereo from another rate to [`RATE`], by windowed sinc, with no delay.
+fn resample(from: &[f32], rate: u32) -> Vec<f32> {
+    const REACH: f64 = 48.0; // zero crossings on each side
+    let gcd = |mut a: usize, mut b: usize| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let common = gcd(rate as usize, RATE as usize);
+    // Output frame `i` falls at input frame `i * step / phases`.
+    let (step, phases) = (rate as usize / common, RATE as usize / common);
+    let cutoff = (RATE as f64 / rate as f64).min(1.0) * 0.97;
+    let half = (REACH / cutoff).ceil() as usize;
+    let taps: Vec<Vec<f32>> = (0..phases)
+        .map(|phase| {
+            let taps = (0..2 * half).map(|k| {
+                let x = k as f64 - (half - 1) as f64 - phase as f64 / phases as f64;
+                let y = std::f64::consts::PI * x * cutoff;
+                let sinc = if y.abs() < 1e-9 { 1.0 } else { y.sin() / y };
+                // Blackman window.
+                let w = std::f64::consts::PI * x / half as f64;
+                sinc * (0.42 + 0.5 * w.cos() + 0.08 * (2.0 * w).cos())
+            });
+            let taps: Vec<f64> = taps.collect();
+            let sum: f64 = taps.iter().sum();
+            taps.iter().map(|t| (t / sum) as f32).collect()
+        })
+        .collect();
+    let frames = from.len() / 2;
+    let count = (frames as f64 * phases as f64 / step as f64).round() as usize;
+    let mut out = Vec::with_capacity(count * 2);
+    for i in 0..count {
+        let (at, phase) = (i * step / phases, i * step % phases);
+        let mut sum = [0.0f32; 2];
+        for (k, tap) in taps[phase].iter().enumerate() {
+            let Some(frame) = (at + k + 1).checked_sub(half).filter(|f| *f < frames) else { continue };
+            sum[0] += tap * from[frame * 2];
+            sum[1] += tap * from[frame * 2 + 1];
+        }
+        out.extend(sum);
+    }
+    out
+}
+
 pub fn write_wav(path: &Path, audio: &Audio) -> Result<()> {
     let spec = hound::WavSpec {
         channels: audio.channels,
@@ -169,6 +221,24 @@ pub fn read_stem(path: &Path) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resampling_keeps_the_tune_and_the_timing() {
+        let tone = |rate: u32| -> Vec<f32> {
+            let at = |i: u32| (i as f32 / rate as f32 * 3000.0 * std::f32::consts::TAU).sin() * 0.5;
+            (0..rate / 2).flat_map(|i| [at(i), -at(i)]).collect()
+        };
+        for rate in [48_000, 32_000, 96_000] {
+            let out = to_stereo(&Audio { samples: tone(rate), channels: 2, rate });
+            let want = tone(RATE);
+            assert_eq!(out.len(), want.len());
+            let middle = 4000..want.len() - 4000;
+            let worst = out[middle.clone()].iter().zip(&want[middle]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(worst < 0.002, "{rate}: off by {worst}");
+        }
+        let mono = to_stereo(&Audio { samples: vec![0.1, 0.2], channels: 1, rate: RATE });
+        assert_eq!(mono, [0.1, 0.1, 0.2, 0.2]);
+    }
 
     #[test]
     fn notes_survive_and_leave_the_sound_alone() {

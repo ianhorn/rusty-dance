@@ -147,14 +147,16 @@ impl Song {
     }
 
     /// Save every piece this song was split into, as "<name> - drums.wav" and
-    /// so on, in a new folder called `name`.
-    pub fn save_pieces(&self, folder: &Path, name: &str) -> Result<PathBuf> {
+    /// so on, in a new folder called `name`, with a voice-free copy of the
+    /// whole song made from `original`.
+    pub fn save_pieces(&self, original: &Path, folder: &Path, name: &str) -> Result<PathBuf> {
         let dir = folder.join(name);
         if dir.exists() {
             bail!("{} is already there; choose another name", dir.display());
         }
         fs::create_dir_all(&dir).with_context(|| format!("can't make {}", dir.display()))?;
         self.write_pieces(&dir, name)?;
+        self.write_instrumental(original, &dir, name)?;
         Ok(dir)
     }
 
@@ -166,6 +168,20 @@ impl Song {
             audio::copy_with_note(file, &piece_file(dir, name, stem), &serde_json::to_string(&note)?)?;
         }
         Ok(())
+    }
+
+    /// Save the whole song without its voice as "<name> - no vocals.wav",
+    /// unless it's already there.
+    pub fn write_instrumental(&self, original: &Path, dir: &Path, name: &str) -> Result<()> {
+        let file = piece_file(dir, name, "no vocals");
+        if !self.whole() || file.exists() {
+            return Ok(());
+        }
+        // Under another name until it's finished, so half of one is never kept.
+        let part = file.with_extension("saving");
+        let samples = self.instrumental(original)?;
+        audio::write_wav(&part, &audio::Audio { samples, channels: 2, rate: audio::RATE })?;
+        fs::rename(&part, &file).with_context(|| format!("can't write {}", file.display()))
     }
 
     /// Put a song back together from the pieces saved in `dir`, or `None` if
@@ -213,8 +229,43 @@ impl Song {
     }
 
     /// The whole song without its voice, otherwise as it was recorded.
-    pub fn instrumental(&self) -> Result<Vec<f32>> {
-        self.only(&["drums", "bass", "other"])
+    ///
+    /// This takes the voice out of the original instead of adding up the other
+    /// pieces, so only the mistakes made in splitting off the voice are heard.
+    pub fn instrumental(&self, original: &Path) -> Result<Vec<f32>> {
+        match self.original_without(original, &["vocals"])? {
+            Some(mut out) => {
+                limit(&mut out);
+                Ok(out)
+            }
+            None => self.only(&["drums", "bass", "other"]),
+        }
+    }
+
+    /// Everything but the voice and drums. Like [`Song::instrumental`], it's
+    /// what's left of the original, so with the drums it makes the whole music.
+    pub fn backing(&self, original: &Path) -> Result<Vec<f32>> {
+        match self.original_without(original, &["vocals", "drums"])? {
+            Some(out) => Ok(out),
+            None => self.only(&["bass", "other"]),
+        }
+    }
+
+    /// The original with these stems taken out, or `None` if they don't fit it.
+    fn original_without(&self, original: &Path, stems: &[&str]) -> Result<Option<Vec<f32>>> {
+        if !self.whole() {
+            return Ok(None);
+        }
+        let mut out = audio::to_stereo(&audio::decode(original)?);
+        for stem in stems {
+            let samples = self.stem(stem)?;
+            // They come from the same sound, so they line up; if not, don't guess.
+            if out.len().abs_diff(samples.len()) > 8 {
+                return Ok(None);
+            }
+            out.iter_mut().zip(samples).for_each(|(o, s)| *o -= s);
+        }
+        Ok(Some(out))
     }
 
     /// The whole song with only these stems, as far as it has them.

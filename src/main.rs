@@ -35,7 +35,8 @@ enum Command {
         #[arg(long)]
         wav: bool,
     },
-    /// Save the drums, bass, other and vocals of songs as separate files
+    /// Save the drums, bass, other and vocals of songs as separate files, and
+    /// a copy without the voice
     Pieces {
         #[arg(required = true)]
         songs: Vec<PathBuf>,
@@ -151,14 +152,14 @@ fn main() -> Result<()> {
             for path in &songs {
                 let song = Song::load(path, root())?;
                 let name = format!("{} (instrumental).{}", song.name, if wav { "wav" } else { "mp3" });
-                save(&folder.join(name), song.instrumental()?)?;
+                save(&folder.join(name), song.instrumental(path)?)?;
             }
             Ok(())
         }
         Command::Pieces { songs, folder } => {
             for path in &songs {
                 let song = Song::load(path, root())?;
-                println!("Saved {}", song.save_pieces(&folder, &song.name)?.display());
+                println!("Saved {}", song.save_pieces(path, &folder, &song.name)?.display());
             }
             Ok(())
         }

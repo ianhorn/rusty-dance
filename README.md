@@ -30,6 +30,10 @@ move them as you like: the tempo, beats and key are stored inside each file, so
 they can be used in a piecemeal mix like any song, without splitting again. An
 audio editor may drop that information; the file is then treated as a new song.
 
+Beside them is `song a - no vocals.wav`, the whole song without its voice. It's
+the original with only the voice taken out, so it sounds cleaner than the
+separate pieces added together.
+
 ## 2. Mix songs
 
 Give these the original downloads; the voice is removed automatically. Songs
@@ -84,8 +88,9 @@ cargo run --bin rusty-mixer-gui
 
 **Media.** Import songs with the button, or drop them on the window. Each is
 copied into the project and split, and its drums, bass, other and vocals are
-saved beside it in the project's `Media` folder: about 450 MB for a five-minute
-song. Right-click a song and choose **Show its files** to see them.
+saved beside it in the project's `Media` folder: about 550 MB for a five-minute
+song. There's also a `no vocals` copy of the whole song, for use elsewhere.
+Right-click a song and choose **Show its files** to see them.
 
 **Source.** Click a song, or one of its pieces, to see it here. Click the
 waveform to listen from there, or drag across it to mark the stretch to use.
@@ -94,6 +99,8 @@ The buttons choose which pieces are included. The voice starts switched off.
 **Timeline.** Drag songs, pieces or marked stretches onto the tracks. Clips on
 different tracks play on top of each other. Dropping a clip on another covers
 what's underneath, and nothing else moves. Drag a clip's end to trim it.
+With drums, bass and other all on, a clip plays from the original recording with
+the voice taken out, which is cleaner than the separate pieces.
 Select a clip to set its volume, fades and pieces. Each track has its own volume,
 mute (M) and solo (S). You can change things while the mix is playing.
 

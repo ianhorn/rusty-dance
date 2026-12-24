@@ -11,15 +11,37 @@ use rusty_mixer::{
     grid,
     live::{self, PAD, Score, Voice},
     plan::Part,
+    song::Song,
 };
 
-use crate::project::Loaded;
+use crate::{edit::Stems, project::Loaded};
+
+/// What a span plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sound {
+    Stem(Part),
+    /// Bass and other as one, taken from the original recording: together with
+    /// the drums, this has none of what splitting them apart loses.
+    Backing,
+}
+
+impl Sound {
+    /// What to play for a clip with these pieces switched on.
+    pub fn of(song: &Song, stems: Stems) -> Vec<Sound> {
+        let on = Part::ALL.into_iter().zip(stems).filter(|(part, on)| *on && song.has(part.stem())).map(|(part, _)| part);
+        if song.whole() && stems[..3] == [true; 3] {
+            let kept = on.filter(|p| matches!(p, Part::Drums | Part::Vocals)).map(Sound::Stem);
+            return kept.chain([Sound::Backing]).collect();
+        }
+        on.map(Sound::Stem).collect()
+    }
+}
 
 /// A stretch of one piece of a song, as it should be heard.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Span {
     pub media: u64,
-    pub part: Part,
+    pub sound: Sound,
     pub first: usize,
     pub beats: usize,
     /// In beats of the mix.
@@ -41,7 +63,7 @@ pub fn join(mut spans: Vec<Span>) -> Vec<Span> {
     for s in spans {
         let before = out.iter_mut().find(|b| {
             b.media == s.media
-                && b.part == s.part
+                && b.sound == s.sound
                 && b.at + b.len == s.at
                 && b.first + b.beats == s.first
                 && b.volume == s.volume
@@ -65,7 +87,7 @@ pub fn join(mut spans: Vec<Span>) -> Vec<Span> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
     media: u64,
-    part: Part,
+    sound: Sound,
     tempo: u64,
     shift: u64,
 }
@@ -159,8 +181,8 @@ impl Engine {
                 missing += 1;
                 continue;
             };
-            let shift = if s.part == Part::Drums { 0.0 } else { s.shift };
-            let key = Key { media: s.media, part: s.part, tempo: tempo.to_bits(), shift: shift.to_bits() };
+            let shift = if s.sound == Sound::Stem(Part::Drums) { 0.0 } else { s.shift };
+            let key = Key { media: s.media, sound: s.sound, tempo: tempo.to_bits(), shift: shift.to_bits() };
             let covers = |first: usize, beats: usize| first <= s.first && first + beats >= s.first + s.beats;
             let Some(r) = self.ready.get(&key).and_then(|all| all.iter().find(|r| covers(r.first, r.beats))) else {
                 missing += 1;
@@ -177,7 +199,10 @@ impl Engine {
             used.push(Arc::as_ptr(&r.sound));
             let song_beat = 4.0 * beat / grid::beats_per_bar(loaded.song.bpm, tempo) as f64;
             let at = frames(s.at as f64);
-            let level = live::level(&loaded.song, s.part) + f64::from(s.volume);
+            let level = match s.sound {
+                Sound::Stem(part) => live::level(&loaded.song, part),
+                Sound::Backing => live::backing_level(&loaded.song),
+            } + f64::from(s.volume);
             score.voices.push(Voice {
                 sound: r.sound.clone(),
                 from: PAD + ((s.first - r.first) as f64 * song_beat).round() as usize,
@@ -200,7 +225,11 @@ impl Engine {
 fn render(job: Job) -> Done {
     let Job { key, first, beats, loaded } = job;
     let song = &loaded.song;
-    let sound = song.stem(key.part.stem()).map(|source| live::stretch(song, key.part, first, beats, &source, f64::from_bits(key.tempo), f64::from_bits(key.shift)));
+    let (source, part) = match key.sound {
+        Sound::Stem(part) => (song.stem(part.stem()), part),
+        Sound::Backing => (song.backing(&loaded.original), Part::Other),
+    };
+    let sound = source.map(|source| live::stretch(song, part, first, beats, &source, f64::from_bits(key.tempo), f64::from_bits(key.shift)));
     let (sound, failed) = match sound {
         Ok(sound) => (sound, None),
         // Silence, so it isn't tried over and over.
@@ -215,7 +244,7 @@ mod tests {
 
     #[test]
     fn unmoved_cuts_are_joined() {
-        let span = |first, at, len| Span { media: 1, part: Part::Bass, first, beats: len, at, len, volume: 0.0, fade_in: 0.0, fade_out: 0.0, shift: 0.0 };
+        let span = |first, at, len| Span { media: 1, sound: Sound::Stem(Part::Bass), first, beats: len, at, len, volume: 0.0, fade_in: 0.0, fade_out: 0.0, shift: 0.0 };
         assert_eq!(join(vec![span(14, 4, 6), span(10, 0, 4)]), [span(10, 0, 10)]);
         // Moved, from elsewhere in the song, or a different volume.
         assert_eq!(join(vec![span(10, 0, 4), span(14, 5, 6)]).len(), 2);

@@ -16,7 +16,7 @@ use rusty_mixer::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    edit::{Edit, Stems, Track},
+    edit::{Edit, MUSIC, Stems, Track},
     wave::Peaks,
 };
 
@@ -113,6 +113,8 @@ pub fn place_for(dir: &Path, origin: &Path, taken: &[&Path]) -> PathBuf {
 /// A song ready to use.
 pub struct Loaded {
     pub song: Song,
+    /// The project's copy of the song as it was imported.
+    pub original: PathBuf,
     /// The shape of each piece it has.
     pub peaks: [Option<Peaks>; 4],
     /// The beats that start a bar.
@@ -124,6 +126,16 @@ impl Loaded {
         self.song.beats.duration
     }
 
+    /// These pieces together. The usual ones come from the original, which is
+    /// cleaner than adding them up.
+    pub fn sound(&self, stems: Stems) -> Result<Vec<f32>> {
+        if self.song.whole() && stems == MUSIC {
+            return self.song.instrumental(&self.original);
+        }
+        let stems: Vec<&str> = Part::ALL.iter().zip(stems).filter(|(_, on)| *on).map(|(p, _)| p.stem()).collect();
+        self.song.only(&stems)
+    }
+
     /// The lowest and highest of these pieces over a fraction `a..b` of the
     /// song.
     pub fn shape(&self, stems: Stems, a: f32, b: f32) -> [f32; 2] {
@@ -133,7 +145,7 @@ impl Loaded {
 }
 
 /// Gets a song ready: copies it into the project, splits it and saves the
-/// pieces beside it. Whatever has been done before is used as it is.
+/// pieces beside it, with a voice-free copy of the whole song. Whatever has been done before is used as it is.
 pub fn load(file: &Path, origin: &Path, root: &Path) -> Result<Loaded> {
     // One at a time: splitting uses the whole graphics card.
     static BUSY: Mutex<()> = Mutex::new(());
@@ -156,6 +168,7 @@ pub fn load(file: &Path, origin: &Path, root: &Path) -> Result<Loaded> {
             song
         }
     };
+    song.write_instrumental(file, dir, &name)?;
     let lines = piece::bar_lines(&song);
     if lines.is_empty() {
         bail!("couldn't find the bars in {name}");
@@ -168,7 +181,7 @@ pub fn load(file: &Path, origin: &Path, root: &Path) -> Result<Loaded> {
         jobs.map(|job| job.join().unwrap_or(Ok(None)))
     });
     let [a, b, c, d] = peaks;
-    Ok(Loaded { song, peaks: [a?, b?, c?, d?], lines })
+    Ok(Loaded { song, original: file.to_path_buf(), peaks: [a?, b?, c?, d?], lines })
 }
 
 #[cfg(test)]

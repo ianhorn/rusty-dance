@@ -40,6 +40,13 @@ pub fn level(song: &Song, part: Part) -> f64 {
     (mix::target_level(part) - song.loudness(part.stem())).min(14.0)
 }
 
+/// The same for [`Song::backing`]: as loud as its bass and other would be.
+pub fn backing_level(song: &Song) -> f64 {
+    let sum = |a: f64, b: f64| 10.0 * (10f64.powf(a / 10.0) + 10f64.powf(b / 10.0)).log10();
+    let target = sum(mix::target_level(Part::Bass), mix::target_level(Part::Other));
+    (target - sum(song.loudness("bass"), song.loudness("other"))).min(14.0)
+}
+
 /// Some sound, and when to play it. Times are in frames.
 #[derive(Clone)]
 pub struct Voice {

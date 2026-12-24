@@ -20,7 +20,7 @@ use rusty_mixer::{
 
 use crate::{
     edit::{self, Clip, Edit, Media, Step, Stems, Track as Lane},
-    engine::{self, Engine, Span},
+    engine::{self, Engine, Sound, Span},
     look, player::{Player, Track, What},
     project::{self, Loaded, Project},
     root,
@@ -580,25 +580,28 @@ impl Desk {
                 continue;
             }
             let loaded = self.loaded(c.media);
+            let sounds = match loaded {
+                Some(l) => Sound::of(&l.song, c.stems),
+                // Still being split: these count as missing until it's done.
+                None => Part::ALL.into_iter().zip(c.stems).filter(|(_, on)| *on).map(|(p, _)| Sound::Stem(p)).collect(),
+            };
             let shift = match (loaded, edit.key) {
                 (Some(l), Some(key)) if edit.match_keys => l.song.key.shift_to(&key),
                 _ => 0.0,
             };
-            for (part, _) in Part::ALL.into_iter().zip(c.stems).filter(|(_, on)| *on) {
-                if loaded.is_none_or(|l| l.song.has(part.stem())) {
-                    spans.push(Span {
-                        media: c.media,
-                        part,
-                        first: c.first,
-                        beats: c.beats,
-                        at: c.at,
-                        len: c.len(self.step(c.media)),
-                        volume: c.volume + track.volume,
-                        fade_in: c.fade_in,
-                        fade_out: c.fade_out,
-                        shift,
-                    });
-                }
+            for sound in sounds {
+                spans.push(Span {
+                    media: c.media,
+                    sound,
+                    first: c.first,
+                    beats: c.beats,
+                    at: c.at,
+                    len: c.len(self.step(c.media)),
+                    volume: c.volume + track.volume,
+                    fade_in: c.fade_in,
+                    fade_out: c.fade_out,
+                    shift,
+                });
             }
         }
         engine::join(spans)
@@ -673,14 +676,13 @@ impl Desk {
             }
             return;
         }
-        let stems: Vec<&str> = Part::ALL.iter().zip(source.stems).filter(|(_, on)| *on).map(|(p, _)| p.stem()).collect();
-        if stems.is_empty() {
+        if source.stems == [false; 4] {
             return self.complain("Switch on at least one piece to hear it");
         }
         self.player.stop();
         self.fetching = Some((source, from, to));
         self.in_background(move || {
-            let track = loaded.song.only(&stems).map(|s| Track { samples: s.into(), channels: 2, rate: RATE });
+            let track = loaded.sound(source.stems).map(|s| Track { samples: s.into(), channels: 2, rate: RATE });
             Msg::Heard(source.media, source.stems, track.map_err(|e| format!("{e:#}")))
         });
     }
