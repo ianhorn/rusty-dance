@@ -1,9 +1,9 @@
 [package]
-name = "rusty-dance"
+name = "rusty-mixer"
 version = "0.1.0"
 edition = "2024"
-# `cargo run` is the command line; the window is `cargo run --bin rusty-dance-gui`.
-default-run = "rusty-dance"
+# `cargo run` is the command line; the window is `cargo run --bin rusty-mixer-gui`.
+default-run = "rusty-mixer"
 
 [dependencies]
 anyhow = "1.0.105"

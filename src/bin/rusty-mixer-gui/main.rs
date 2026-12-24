@@ -1,4 +1,4 @@
-//! The rusty-dance window: piecemeal, mashup and blend, with songs you can
+//! The rusty-mixer window: piecemeal, mashup and blend, with songs you can
 //! hear and parts you choose on their waveforms.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -13,7 +13,7 @@ use std::{
 };
 
 use eframe::egui::{self, RichText};
-use rusty_dance::{
+use rusty_mixer::{
     audio::{self, Audio, RATE},
     make::{self, Made, Sound, clock},
     piece::parse_time,
@@ -26,13 +26,13 @@ use wave::Peaks;
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("rusty-dance")
+            .with_title("rusty-mixer")
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([760.0, 480.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native("rusty-dance", options, Box::new(|cc| {
+    eframe::run_native("rusty-mixer", options, Box::new(|cc| {
         // Always dark, whatever Windows is set to.
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         // The stock dark theme's text is a dim grey.
@@ -749,7 +749,7 @@ impl eframe::App for App {
 
         egui::Panel::top("tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("rusty-dance").strong().size(16.0));
+                ui.label(RichText::new("rusty-mixer").strong().size(16.0));
                 ui.separator();
                 for (mode, label) in [(Mode::Piece, "Piecemeal"), (Mode::Mashup, "Mashup"), (Mode::Blend, "Blend")] {
                     ui.selectable_value(&mut self.mode, mode, RichText::new(label).size(15.0));

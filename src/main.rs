@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use rusty_dance::{
+use rusty_mixer::{
     audio::{self, Audio, RATE},
     make::{self, Made, clock},
     mix::{self, Ending, Settings},

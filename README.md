@@ -1,4 +1,4 @@
-# rusty-dance
+# rusty-mixer
 A dance music routine compiler written in Rust.
 
 It does two things: takes the voice out of songs you've downloaded, and mixes
@@ -56,7 +56,7 @@ Piecemeal, mashup and blend also work in a window, where you can hear songs and
 choose parts on their waveforms:
 
 ```
-cargo run --bin rusty-dance-gui
+cargo run --bin rusty-mixer-gui
 ```
 
 Add songs with **Add songs…** or by dropping them on the window (or name them

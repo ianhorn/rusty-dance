@@ -1,4 +1,4 @@
-"""Split one song into stems and find its beats. Called by rusty-dance.
+"""Split one song into stems and find its beats. Called by rusty-mixer.
 
 usage: analyze.py <source.wav> <output folder>
 
