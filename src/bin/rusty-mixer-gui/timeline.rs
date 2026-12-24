@@ -4,9 +4,9 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, CursorIcon, FontId, Poin
 use rusty_mixer::make::clock;
 
 use crate::{
-    desk::{Command, Desk, Drag, Grab, Source, Tool},
-    edit::{self, Clip},
-    look, panels,
+    desk::{Command, Desk, Drag, Grab, Marking, Source, Tool},
+    edit::{self, Clip, Mark},
+    look, markers, panels,
     project::Loaded,
 };
 
@@ -58,15 +58,22 @@ impl Desk {
         let all = ui.available_rect_before_wrap();
         ui.allocate_rect(all, Sense::hover());
         let ruler = Rect::from_min_max(pos2(all.left() + HEAD, all.top()), pos2(all.right(), all.top() + RULER));
-        let body = Rect::from_min_max(pos2(ruler.left(), ruler.bottom()), pos2(all.right(), all.bottom() - BAR));
+        let tall = if self.project.edit.markers.is_empty() { 0.0 } else { markers::LANE };
+        let lane = Rect::from_min_size(ruler.left_bottom(), vec2(ruler.width(), tall));
+        let body = Rect::from_min_max(lane.left_bottom(), pos2(all.right(), all.bottom() - BAR));
         self.view = body.size();
         self.scroll_and_zoom(ui, all, body);
+        if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(all) {
+            self.on_top = false;
+        }
         let place = Place { body, scroll: self.scroll, zoom: self.zoom };
 
         self.draw_rows(ui, all, ruler, &place);
         self.back(ui, &place);
         self.clips(ui, &place);
+        self.marks(ui, ruler, &place);
         self.dropping(ui, &place);
+        self.markers(ui, lane, &place);
         self.ruler(ui, ruler, &place);
         self.heads(ui, Rect::from_min_max(pos2(all.left(), body.top()), pos2(body.left(), body.bottom())), &place);
         self.scroll_bar(ui, Rect::from_min_max(pos2(body.left(), body.bottom()), all.max));
@@ -135,7 +142,9 @@ impl Desk {
     fn ruler(&mut self, ui: &mut egui::Ui, ruler: Rect, place: &Place) {
         let response = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Playhead"));
-        if (response.dragged() || response.clicked() || response.is_pointer_button_down_on())
+        if self.tool == Tool::Mark {
+            self.draw_marks_with(ui, &response, |_| Some(None), place);
+        } else if (response.dragged() || response.clicked() || response.is_pointer_button_down_on())
             && let Some(p) = response.interact_pointer_pos()
         {
             self.move_playhead(self.snap(place.beat(p.x)));
@@ -149,6 +158,10 @@ impl Desk {
             let x = place.x(beat as f64);
             painter.vline(x, ruler.bottom() - 9.0..=ruler.bottom(), Stroke::new(1.0, look::DIM.gamma_multiply(0.6)));
             painter.text(pos2(x + 4.0, ruler.top() + 5.0), Align2::LEFT_TOP, clock(self.seconds(beat as f64)), FontId::proportional(11.0), look::DIM);
+        }
+        for m in self.project.edit.marks.iter().filter(|m| m.track.is_none()) {
+            let band = Rect::from_x_y_ranges(place.x(m.from as f64)..=place.x(m.to as f64), ruler.bottom() - 6.0..=ruler.bottom());
+            painter.rect_filled(band, 0.0, look::MARKED);
         }
         let x = place.x(self.playhead);
         painter.vline(x, ruler.top() + 10.0..=place.body.bottom(), Stroke::new(1.5, look::PLAYHEAD));
@@ -213,6 +226,123 @@ impl Desk {
                 line.vline(x, rect.y_range(), Stroke::new(2.0, Color32::WHITE));
             }
             self.touch_clip(&ui, clip, rect, response, place);
+        }
+    }
+
+    fn markers(&mut self, ui: &mut egui::Ui, lane: Rect, place: &Place) {
+        ui.painter().rect_filled(lane, 0.0, look::PANEL);
+        let mut all = std::mem::take(&mut self.project.edit.markers);
+        let mut naming = self.naming;
+        let on = markers::Lane {
+            area: lane,
+            below: place.body,
+            x_of: &|at| place.x(at),
+            per_point: 1.0 / f64::from(place.zoom),
+            time: &|at| clock(self.seconds(at)),
+        };
+        let go = markers::show(ui, &on, &mut all, &mut naming);
+        (self.project.edit.markers, self.naming) = (all, naming);
+        if let Some(at) = go {
+            self.show_place(at);
+        }
+    }
+
+    /// What's marked to be cut out, over the clips.
+    fn marks(&mut self, ui: &mut egui::Ui, ruler: Rect, place: &Place) {
+        if self.tool == Tool::Mark {
+            let response = ui.interact(place.body, ui.scope_id().with("marks"), Sense::click_and_drag());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Mark parts to cut out"));
+            let count = self.project.edit.tracks.len();
+            self.draw_marks_with(ui, &response, |p| Some(place.track(p.y) as usize).filter(|t| *t < count).map(Some), place);
+        }
+        let painter = ui.painter_at(place.body);
+        let show = |from: f64, to: f64, track: Option<usize>| {
+            let rows = match track {
+                Some(t) => place.y(t as f32)..=place.y(t as f32 + 1.0) - 1.0,
+                None => ruler.bottom()..=place.y(self.project.edit.tracks.len() as f32),
+            };
+            let area = Rect::from_x_y_ranges(place.x(from)..=place.x(to), rows);
+            painter.rect(area, 0.0, look::MARKED.gamma_multiply(0.38), Stroke::new(1.5, look::MARKED), StrokeKind::Inside);
+        };
+        for m in &self.project.edit.marks {
+            show(m.from as f64, m.to as f64, m.track);
+        }
+        if let Some(from) = self.mark_from {
+            show(from.min(self.playhead), from.max(self.playhead), None);
+        }
+    }
+
+    /// Marks by dragging, moves a mark's end if that's what was grabbed, and
+    /// removes a mark that's clicked. `track_at` is the track to mark on, if
+    /// there's one there, or all of them.
+    fn draw_marks_with(&mut self, ui: &egui::Ui, response: &Response, track_at: impl Fn(Pos2) -> Option<Option<usize>>, place: &Place) {
+        // The ones for a single track are on top of the ones for all.
+        let find = |marks: &[Mark], p: Pos2, reach: f32| {
+            let here = |m: &Mark| place.x(m.from as f64) - reach <= p.x && p.x <= place.x(m.to as f64) + reach;
+            let track = track_at(p)?;
+            let mut found = [track, None].into_iter().filter_map(|t| marks.iter().position(|m| m.track == t && here(m)));
+            found.next()
+        };
+        // An end within reach: the mark, and its other end.
+        let end_at = |marks: &[Mark], p: Pos2| {
+            let i = find(marks, p, EDGE / 2.0)?;
+            let (left, right) = (place.x(marks[i].from as f64), place.x(marks[i].to as f64));
+            let near = |x: f32| (p.x - x).abs() <= (EDGE / 2.0 + 1.0).min((right - left) / 3.0);
+            if near(left) {
+                Some((i, marks[i].to))
+            } else {
+                near(right).then_some((i, marks[i].from))
+            }
+        };
+        if response.clicked()
+            && let Some(i) = response.interact_pointer_pos().and_then(|p| find(&self.project.edit.marks, p, 0.0))
+        {
+            self.project.edit.marks.remove(i);
+        }
+        if response.drag_started_by(PointerButton::Primary)
+            && let Some(p) = ui.input(|i| i.pointer.press_origin())
+        {
+            let before = self.project.edit.marks.clone();
+            let mut others = before.clone();
+            self.marking = if let Some((i, other)) = end_at(&before, p) {
+                let track = others.remove(i).track;
+                Some(Marking { anchor: other as f64, track, others, before })
+            } else {
+                track_at(p).map(|track| Marking { anchor: self.pull(place.beat(p.x), None, &[]), track, others, before })
+            };
+        }
+        if response.dragged_by(PointerButton::Primary)
+            && self.marking.is_some()
+            && let Some(p) = ui.input(|i| i.pointer.latest_pos())
+        {
+            self.scroll_along(ui, p, place);
+            let at = self.pull(place.beat(p.x), None, &[]);
+            if let Some(m) = &self.marking {
+                let mut marks = m.others.clone();
+                edit::mark(&mut marks, self.mark_between(m.anchor, at, m.track));
+                self.project.edit.marks = marks;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                && let Some(m) = self.marking.take()
+            {
+                self.project.edit.marks = m.before;
+            }
+        }
+        if response.drag_stopped() {
+            self.marking = None;
+        }
+        if let Some(p) = response.hover_pos() {
+            let end = end_at(&self.project.edit.marks, p).is_some();
+            ui.ctx().set_cursor_icon(if end { CursorIcon::ResizeHorizontal } else { CursorIcon::Crosshair });
+        }
+    }
+
+    /// Scrolls when something's dragged past the edge.
+    fn scroll_along(&mut self, ui: &egui::Ui, p: Pos2, place: &Place) {
+        let past = (p.x - place.body.right() + 24.0).max(0.0) - (place.body.left() + 24.0 - p.x).max(0.0);
+        if past != 0.0 {
+            self.scroll.x = (self.scroll.x + past.clamp(-24.0, 24.0) * 0.5).max(0.0);
+            ui.ctx().request_repaint();
         }
     }
 
@@ -281,12 +411,7 @@ impl Desk {
             } else if response.dragged_by(PointerButton::Primary)
                 && let Some(p) = ui.input(|i| i.pointer.latest_pos())
             {
-                // Scroll along when it's taken past the edge.
-                let past = (p.x - place.body.right() + 24.0).max(0.0) - (place.body.left() + 24.0 - p.x).max(0.0);
-                if past != 0.0 {
-                    self.scroll.x = (self.scroll.x + past.clamp(-24.0, 24.0) * 0.5).max(0.0);
-                    ui.ctx().request_repaint();
-                }
+                self.scroll_along(ui, p, place);
                 self.drag_to(place.beat(p.x), place.track(p.y), ui.input(|i| i.modifiers.alt));
             }
             if !response.dragged() {
@@ -370,7 +495,7 @@ impl Desk {
     fn pull(&self, beat: f64, len: Option<f64>, moving: &[u64]) -> f64 {
         let near = f64::from(PULL / self.zoom);
         let still = self.project.edit.clips.iter().filter(|c| !moving.contains(&c.id));
-        let edges = still.flat_map(|c| [c.at as f64, self.end_of(c) as f64]).chain([self.playhead.round()]);
+        let edges = still.flat_map(|c| [c.at as f64, self.end_of(c) as f64]).chain([self.playhead.round()]).chain(self.project.edit.markers.iter().map(|m| m.at.round()));
         let spots = edges.flat_map(|e| [Some(e), len.map(|len| e - len)]).flatten().filter(|e| *e >= 0.0);
         let best = spots.min_by(|a, b| (a - beat).abs().total_cmp(&(b - beat).abs())).filter(|e| (e - beat).abs() < near);
         let grid = self.snap(beat);
@@ -381,10 +506,10 @@ impl Desk {
     fn dropping(&mut self, ui: &mut egui::Ui, place: &Place) {
         let Some(source) = egui::DragAndDrop::payload::<Source>(ui.ctx()).map(|s| *s) else { return };
         let Some(p) = ui.input(|i| i.pointer.latest_pos()).filter(|p| place.body.contains(*p)) else { return };
-        let Some(clip) = self.clip_of(source) else { return };
-        let tempo = self.project.edit.tempo.or(self.loaded(source.media).map(|l| l.song.bpm.round())).unwrap_or(120.0);
-        let bpm = self.loaded(source.media).map_or(tempo, |l| l.song.bpm);
-        let len = clip.len(edit::Step::of(bpm, tempo));
+        let len = self.clips_of(source).1;
+        if len == 0 {
+            return;
+        }
         let at = self.pull(place.beat(p.x), None, &[]);
         let track = (place.track(p.y) as usize).min(self.project.edit.tracks.len());
         let ghost = place.clip(at, at + len as f64, track as f32);
@@ -415,6 +540,17 @@ impl Desk {
         let wave = Rect::from_min_max(pos2(rect.left(), header.bottom()), rect.max).shrink2(vec2(0.0, 3.0));
         if let Some(l) = self.loaded(clip.media) {
             draw_wave(&painter, l, clip, wave, seen, shade(tint.bright));
+        }
+        // The song's own markers go wherever its clips do.
+        if let (Some(l), Some(media)) = (self.loaded(clip.media), self.media(clip.media)) {
+            for m in &media.markers {
+                let into = (l.beat_at(m.at) - clip.first as f64) / clip.beats as f64;
+                if (0.0..1.0).contains(&into) {
+                    let x = rect.left() + rect.width() * into as f32;
+                    painter.vline(x, wave.y_range(), Stroke::new(1.5, look::MARKER));
+                    painter.text(pos2(x + 3.0, wave.bottom() - 1.0), Align2::LEFT_BOTTOM, &m.name, look::bold(10.0), look::MARKER);
+                }
+            }
         }
         let beats = |b: f32| b * self.zoom;
         // Fades are drawn as the line the sound follows.

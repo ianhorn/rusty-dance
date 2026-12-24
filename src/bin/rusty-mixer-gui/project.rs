@@ -126,6 +126,13 @@ impl Loaded {
         self.song.beats.duration
     }
 
+    /// Which beat this second of the song is at, part way between two if so.
+    pub fn beat_at(&self, seconds: f64) -> f64 {
+        let beats = &self.song.beats.beats;
+        let i = beats.partition_point(|b| *b <= seconds).clamp(1, beats.len() - 1);
+        (i - 1) as f64 + (seconds - beats[i - 1]) / (beats[i] - beats[i - 1])
+    }
+
     /// These pieces together. The usual ones come from the original, which is
     /// cleaner than adding them up.
     pub fn sound(&self, stems: Stems) -> Result<Vec<f32>> {

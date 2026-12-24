@@ -19,12 +19,18 @@ use rusty_mixer::{
 };
 
 use crate::{
-    edit::{self, Clip, Edit, Media, Step, Stems, Track as Lane},
+    edit::{self, Clip, Edit, Mark, Media, Step, Stems, Track as Lane},
     engine::{self, Engine, Sound, Span},
-    look, player::{Player, Track, What},
+    look, markers, player::{Player, Track, What},
     project::{self, Loaded, Project},
     root,
 };
+
+/// How a song's speed in the mix differs from its own, if it's noticeable.
+pub fn describe_speed(speed: f64) -> Option<String> {
+    let percent = ((speed - 1.0) * 100.0).round();
+    (percent.abs() >= 2.0).then(|| format!("{}% {}", percent.abs(), if percent > 0.0 { "faster" } else { "slower" }))
+}
 
 pub enum State {
     Waiting,
@@ -63,6 +69,8 @@ pub struct Source {
 pub enum Tool {
     Select,
     Razor,
+    /// Marks parts to cut out.
+    Mark,
 }
 
 /// Which bit of a clip is being dragged.
@@ -83,6 +91,27 @@ pub struct Drag {
     pub next_id: u64,
 }
 
+/// A mark being drawn, or having one of its ends moved.
+pub struct Marking {
+    /// The end that stays put.
+    pub anchor: f64,
+    pub track: Option<usize>,
+    /// The other marks, and all of them as they were.
+    pub others: Vec<Mark>,
+    pub before: Vec<Mark>,
+}
+
+/// Where things are in the song at the top, in seconds.
+#[derive(Default)]
+pub struct Top {
+    pub media: u64,
+    pub at: f64,
+    /// Where a part to leave out was started, until it's ended.
+    pub cut_from: Option<f64>,
+    /// A part being dragged over to leave out.
+    pub drag: Option<(f64, f64)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Undo,
@@ -95,6 +124,14 @@ pub enum Command {
     CloseGap,
     SelectAll,
     Split,
+    DropMarker,
+    NextMarker,
+    PreviousMarker,
+    CutFrom,
+    CutTo,
+    CutOut,
+    CutOutSilent,
+    ClearMarks,
 }
 
 enum Export {
@@ -146,6 +183,15 @@ pub struct Desk {
     /// In beats.
     pub playhead: f64,
     pub drag: Option<Drag>,
+    pub marking: Option<Marking>,
+    /// Where a mark was started at the playhead, until it's ended.
+    pub mark_from: Option<f64>,
+    /// Whether the song at the top was used last, and not the timeline: keys
+    /// for playing and marking go to that one.
+    pub on_top: bool,
+    pub top: Top,
+    /// The marker being renamed, and whether that's only just begun.
+    pub naming: Option<(u64, bool)>,
     pub play_when_ready: bool,
     pub meter: f32,
 
@@ -203,6 +249,11 @@ impl Desk {
             view: Vec2::new(800.0, 200.0),
             playhead: 0.0,
             drag: None,
+            marking: None,
+            mark_from: None,
+            on_top: false,
+            top: Top::default(),
+            naming: None,
             play_when_ready: false,
             meter: 0.0,
             auto: None,
@@ -281,7 +332,7 @@ impl Desk {
             let color = self.project.edit.media.iter().map(|m| m.color + 1).max().unwrap_or(0);
             let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             self.get_ready(id, self.dir().join(&file), path.clone());
-            self.project.edit.media.push(Media { id, name, file, origin: path, color, bpm: None, mark: None });
+            self.project.edit.media.push(Media { id, name, file, origin: path, color, bpm: None, mark: None, cuts: Vec::new(), markers: Vec::new() });
         }
     }
 
@@ -353,8 +404,14 @@ impl Desk {
         let both = |c: &Clip| steps.get(&c.media).copied().unwrap_or((Step { song: 1, mix: 1 }, Step { song: 1, mix: 1 }));
         if steps.values().any(|(a, b)| a != b) {
             edit::refit(&mut self.project.edit.clips, |c| both(c).0, |c| both(c).1);
+            // Clips changed length, so the marks are no longer over the same sound.
+            if !self.project.edit.marks.is_empty() {
+                self.project.edit.marks.clear();
+                self.say("The marks were cleared, because the new tempo changed the length of some clips");
+            }
         }
         self.project.edit.tempo = Some(tempo);
+        self.project.edit.tempo_chosen = true;
         if self.player.position().is_some_and(|(w, _)| w == What::Mix) {
             self.player.jump(self.frame());
         }
@@ -391,6 +448,37 @@ impl Desk {
         stems.contains(&true).then_some(clip)
     }
 
+    /// How much faster this song plays in the mix than by itself.
+    pub fn speed(&self, media: u64) -> f64 {
+        self.media(media).and_then(|m| m.bpm).map_or(1.0, |bpm| grid::speed(bpm, self.tempo()))
+    }
+
+    /// Has the project keep to this song's tempo and key, so it plays as it is.
+    pub fn follow_song(&mut self, media: u64) {
+        let Some((tempo, key)) = self.loaded(media).map(|l| (l.song.bpm.round(), l.song.key)) else { return };
+        self.set_tempo(tempo);
+        self.project.edit.tempo_chosen = false;
+        self.project.edit.key = Some(key);
+    }
+
+    /// The clips a source would make at the start of the mix, without the
+    /// parts of the song to leave out, and how long they are together.
+    pub fn clips_of(&self, source: Source) -> (Vec<Clip>, usize) {
+        let (Some(clip), Some(l), Some(media)) = (self.clip_of(source), self.loaded(source.media), self.media(source.media)) else { return (Vec::new(), 0) };
+        let step = Step::of(l.song.bpm, self.project.edit.tempo.unwrap_or(l.song.bpm.round()));
+        let len = clip.len(step);
+        let mut marks = Vec::new();
+        for (from, to) in &media.cuts {
+            let into = |t: f64| self.snap((l.beat_at(t) - clip.first as f64) / step.song as f64 * step.mix as f64).min(len as f64) as usize;
+            edit::mark(&mut marks, Mark { from: into(*from), to: into(*to), track: None });
+        }
+        let mut clips = vec![clip];
+        // They're numbered when they're added.
+        edit::cut_out(&mut clips, &marks, true, |_| step, &mut 0);
+        let len = clips.iter().map(|c| c.end(step)).max().unwrap_or(0);
+        (clips, len)
+    }
+
     /// The first song placed sets the project's tempo and key, unless they've
     /// been set. After that they only change if asked to.
     fn settle_sound(&mut self, media: u64) {
@@ -401,20 +489,22 @@ impl Desk {
 
     /// Puts a source on a track, over whatever is there.
     pub fn place(&mut self, source: Source, at: usize, track: usize) {
-        let Some(clip) = self.clip_of(source) else {
+        let clips = self.clips_of(source).0;
+        if clips.is_empty() {
             self.complain(if source.stems.contains(&true) { "Mark at least one bar of the song to use" } else { "Switch on at least one piece of the song" });
             return;
-        };
+        }
         self.settle_sound(source.media);
         self.add_tracks(track + 1);
-        self.add_clips(vec![Clip { at, track, ..clip }]);
+        self.add_clips(clips.into_iter().map(|c| Clip { at: at + c.at, track, ..c }).collect());
+        if let Some(speed) = describe_speed(self.speed(source.media)) {
+            self.say(format!("This song plays {speed}, to match the project's {:.0} BPM", self.tempo()));
+        }
     }
 
     /// Puts a source at this beat on the first track with room for it.
     pub fn place_free(&mut self, source: Source, at: usize) {
-        let Some(clip) = self.clip_of(source) else { return self.place(source, at, 0) };
-        let tempo = self.project.edit.tempo.or(self.loaded(source.media).map(|l| l.song.bpm.round())).unwrap_or(120.0);
-        let end = at + clip.len(self.step_at(source.media, tempo));
+        let end = at + self.clips_of(source).1;
         let free = |t: usize| !self.project.edit.clips.iter().any(|c| c.track == t && c.at < end && self.end_of(c) > at);
         let track = (0..).find(|t| free(*t)).unwrap_or(0);
         self.place(source, at, track);
@@ -433,9 +523,120 @@ impl Desk {
 
     /// Clears whatever is under the selected clips.
     pub fn cover(&mut self) {
-        let steps: HashMap<u64, Step> = self.project.edit.media.iter().map(|m| (m.id, self.step(m.id))).collect();
-        let step = |c: &Clip| steps.get(&c.media).copied().unwrap_or(Step { song: 1, mix: 1 });
+        let step = self.steps();
         edit::cover(&mut self.project.edit.clips, &self.selected, step, &mut self.project.next_id);
+    }
+
+    fn steps(&self) -> impl Fn(&Clip) -> Step + use<> {
+        let steps: HashMap<u64, Step> = self.project.edit.media.iter().map(|m| (m.id, self.step(m.id))).collect();
+        move |c| steps.get(&c.media).copied().unwrap_or(Step { song: 1, mix: 1 })
+    }
+
+    /// The mark between two places, at least one bar or beat long.
+    pub fn mark_between(&self, a: f64, b: f64, track: Option<usize>) -> Mark {
+        let (from, to) = (a.min(b).round() as usize, a.max(b).round() as usize);
+        let least = if self.snap_bars { 4 } else { 1 };
+        Mark { from, to: to.max(from + least), track }
+    }
+
+    /// The song at the top, if that's what was used last.
+    fn top_media(&self) -> Option<u64> {
+        self.source.filter(|s| self.on_top && self.loaded(s.media).is_some()).map(|s| s.media)
+    }
+
+    pub fn song_mut(&mut self, id: u64) -> Option<&mut Media> {
+        self.project.edit.media.iter_mut().find(|m| m.id == id)
+    }
+
+    /// Goes to a place in the song at the top, and plays on from there if it's
+    /// playing.
+    pub fn go_to_top(&mut self, at: f64) {
+        self.on_top = true;
+        self.top.at = at;
+        if let (Some(source), Some((What::Media(_), _))) = (self.source, self.player.position()) {
+            self.listen(source, at);
+        }
+    }
+
+    /// Starts a part to cut out.
+    fn cut_from(&mut self) {
+        if self.top_media().is_some() {
+            self.top.cut_from = Some(self.top.at);
+        } else {
+            self.mark_from = Some(self.snap(self.playhead));
+        }
+    }
+
+    /// Drops a marker exactly at the playhead, to find the place again.
+    fn drop_marker(&mut self) {
+        let id = self.new_id();
+        let dropped = match self.top_media() {
+            Some(media) => {
+                let at = self.top.at;
+                self.song_mut(media).and_then(|m| markers::drop_at(&mut m.markers, id, at))
+            }
+            None => markers::drop_at(&mut self.project.edit.markers, id, self.playhead),
+        };
+        self.say(match dropped {
+            Some(name) => format!("Dropped {name}. Double-click it to give it a name"),
+            None => "There's already a marker here".into(),
+        });
+    }
+
+    /// Goes to the marker after the playhead, or before it.
+    fn go_to_marker(&mut self, next: bool) {
+        let top = self.top_media();
+        // While playing, "before" means the one before the one just passed.
+        let second = if top.is_some() { 1.0 } else { self.tempo() / 60.0 };
+        let slack = if self.player.position().is_some() { second } else { 0.01 };
+        let (markers, now) = match top.and_then(|id| self.media(id)) {
+            Some(media) => (&media.markers, self.top.at),
+            None => (&self.project.edit.markers, self.playhead),
+        };
+        let found = if next { markers.iter().find(|m| m.at > now + 0.01) } else { markers.iter().rev().find(|m| m.at < now - slack) };
+        match found.map(|m| m.at) {
+            Some(at) if top.is_some() => self.go_to_top(at),
+            Some(at) => self.show_place(at),
+            None => self.say(if next { "No markers after this" } else { "No markers before this" }),
+        }
+    }
+
+    /// Moves the playhead somewhere, and scrolls there if it's out of sight.
+    pub fn show_place(&mut self, at: f64) {
+        self.move_playhead(at);
+        let x = at as f32 * self.zoom - self.scroll.x;
+        if x < 0.0 || x > self.view.x - 10.0 {
+            self.scroll.x = (at as f32 * self.zoom - self.view.x * 0.25).max(0.0);
+        }
+    }
+
+    /// Marks from where a part to cut out was started up to the playhead.
+    fn cut_to(&mut self) {
+        if let (Some(media), Some(from)) = (self.top_media(), self.top.cut_from) {
+            let to = self.top.at;
+            self.top.cut_from = None;
+            if let Some(m) = self.song_mut(media).filter(|_| (to - from).abs() > 0.05) {
+                m.cut(from, to);
+            }
+            return;
+        }
+        let Some(from) = self.mark_from.take() else {
+            return self.say("Press I where the part to cut out starts, then O where it ends");
+        };
+        let new = self.mark_between(from, self.snap(self.playhead), None);
+        edit::mark(&mut self.project.edit.marks, new);
+    }
+
+    fn cut_out(&mut self, close: bool) {
+        let marks = std::mem::take(&mut self.project.edit.marks);
+        let step = self.steps();
+        edit::cut_out(&mut self.project.edit.clips, &marks, close, step, &mut self.project.next_id);
+        if close {
+            edit::shift_markers(&mut self.project.edit.markers, &marks);
+        }
+        self.mark_from = None;
+        let what = if marks.len() == 1 { "the marked part".into() } else { format!("{} marked parts", marks.len()) };
+        self.say(format!("Cut out {what}. Ctrl+Z brings it back"));
     }
 
     pub fn add_tracks(&mut self, count: usize) {
@@ -450,6 +651,8 @@ impl Desk {
         edit.tracks.remove(track);
         edit.clips.retain(|c| c.track != track);
         edit.clips.iter_mut().filter(|c| c.track > track).for_each(|c| c.track -= 1);
+        edit.marks.retain(|m| m.track != Some(track));
+        edit.marks.iter_mut().filter_map(|m| m.track.as_mut()).filter(|t| **t > track).for_each(|t| *t -= 1);
     }
 
     /// Cuts one clip in two.
@@ -468,6 +671,14 @@ impl Desk {
             Command::Undo => !self.undo.is_empty(),
             Command::Redo => !self.redo.is_empty(),
             Command::Paste => !self.clipboard.is_empty(),
+            Command::CutOut | Command::CutOutSilent => !self.project.edit.marks.is_empty(),
+            Command::ClearMarks => !self.project.edit.marks.is_empty() || self.mark_from.is_some(),
+            Command::DropMarker => true,
+            Command::NextMarker | Command::PreviousMarker => {
+                let markers = self.top_media().and_then(|id| self.media(id)).map_or(&self.project.edit.markers, |m| &m.markers);
+                !markers.is_empty()
+            }
+            Command::CutFrom | Command::CutTo => self.top_media().is_some() || !self.project.edit.clips.is_empty(),
             Command::SelectAll | Command::Split => !self.project.edit.clips.is_empty(),
             _ => !self.selected.is_empty(),
         }
@@ -524,6 +735,15 @@ impl Desk {
                 self.selected.clear();
             }
             Command::SelectAll => self.selected = self.project.edit.clips.iter().map(|c| c.id).collect(),
+            Command::DropMarker => self.drop_marker(),
+            Command::NextMarker | Command::PreviousMarker => self.go_to_marker(command == Command::NextMarker),
+            Command::CutFrom => self.cut_from(),
+            Command::CutTo => self.cut_to(),
+            Command::CutOut | Command::CutOutSilent => self.cut_out(command == Command::CutOut),
+            Command::ClearMarks => {
+                self.project.edit.marks.clear();
+                self.mark_from = None;
+            }
             Command::Split => {
                 // The selected clips at the playhead, or every clip there.
                 let at = self.playhead;
@@ -542,6 +762,14 @@ impl Desk {
 
     /// Once a change is finished, makes it something to undo, and saves it.
     fn commit(&mut self) {
+        // With nothing on the timeline, the next song sets the tempo and key
+        // afresh: one that's gone shouldn't have a say in how it plays.
+        if self.project.edit.clips.is_empty() && self.drag.is_none() {
+            self.project.edit.key = None;
+            if !self.project.edit.tempo_chosen {
+                self.project.edit.tempo = None;
+            }
+        }
         let edit = &self.project.edit;
         self.selected.retain(|id| edit.clips.iter().any(|c| c.id == *id));
         if self.drag.is_some() || self.project.edit == self.committed || self.ctx.input(|i| i.pointer.any_down()) || self.ctx.text_edit_focused() {
@@ -635,9 +863,9 @@ impl Desk {
             self.play_when_ready = false;
             self.fetching = None;
             self.player.stop();
-        } else if self.project.edit.clips.is_empty() {
+        } else if self.on_top || self.project.edit.clips.is_empty() {
             match self.source {
-                Some(source) => self.listen(source, 0.0),
+                Some(source) => self.listen(source, self.top.at),
                 None => self.say("Drag a song onto the timeline to start"),
             }
         } else {
@@ -655,9 +883,17 @@ impl Desk {
     }
 
     pub fn move_playhead(&mut self, beat: f64) {
+        self.on_top = false;
         self.playhead = beat.max(0.0);
         if self.player.position().is_some_and(|(w, _)| w == What::Mix) {
             self.player.jump(self.frame());
+        }
+    }
+
+    /// Forgets where things were in the last song at the top, if it's another.
+    pub fn look_at(&mut self, media: u64) {
+        if self.top.media != media {
+            self.top = Top { media, ..Default::default() };
         }
     }
 
@@ -668,7 +904,12 @@ impl Desk {
         let mark = self.media(source.media).and_then(|m| m.mark);
         let to = mark.map_or(f64::MAX, |(_, to)| to);
         let to = if from < to { to } else { f64::MAX };
+        // From the start again if it had reached the end.
+        let from = if from + 0.1 < loaded.seconds() { from } else { 0.0 };
         self.play_when_ready = false;
+        self.on_top = true;
+        self.look_at(source.media);
+        self.top.at = from;
         if let Some((_, track)) = self.heard.as_ref().filter(|(s, _)| *s == source) {
             let track = track.clone();
             if let Err(e) = self.player.play(What::Media(source.media), &track, from, to) {
@@ -819,6 +1060,7 @@ impl Desk {
         // On new tracks, unless all there are have never been used.
         if self.project.edit.clips.is_empty() {
             self.project.edit.tracks.clear();
+            self.project.edit.marks.clear();
         }
         let base = self.project.edit.tracks.len();
         for (media, part) in &lanes {
@@ -899,7 +1141,7 @@ impl Desk {
     }
 
     fn keys(&mut self) {
-        if self.ctx.text_edit_focused() || self.drag.is_some() || self.auto.is_some() {
+        if self.ctx.text_edit_focused() || self.drag.is_some() || self.marking.is_some() || self.auto.is_some() {
             return;
         }
         let ctx = self.ctx.clone();
@@ -917,6 +1159,13 @@ impl Desk {
             (shift, Key::Delete, Command::CloseGap),
             (none, Key::Delete, Command::Delete),
             (none, Key::Backspace, Command::Delete),
+            (ctrl | shift, Key::M, Command::PreviousMarker),
+            (shift, Key::M, Command::NextMarker),
+            (none, Key::M, Command::DropMarker),
+            (none, Key::I, Command::CutFrom),
+            (none, Key::O, Command::CutTo),
+            (shift, Key::Enter, Command::CutOutSilent),
+            (none, Key::Enter, Command::CutOut),
         ] {
             if pressed(modifiers, key) {
                 self.run(command);
@@ -947,6 +1196,13 @@ impl Desk {
         if pressed(none, Key::C) {
             self.tool = Tool::Razor;
         }
+        if pressed(none, Key::X) {
+            self.tool = Tool::Mark;
+        }
+        if (self.mark_from.is_some() || self.top.cut_from.is_some()) && pressed(none, Key::Escape) {
+            self.mark_from = None;
+            self.top.cut_from = None;
+        }
         if pressed(none, Key::Home) {
             self.move_playhead(0.0);
             self.scroll.x = 0.0;
@@ -965,7 +1221,16 @@ impl Desk {
 
     /// Keeps the playhead on what's playing, and in view.
     fn follow(&mut self) {
-        let Some((What::Mix, t)) = self.player.position() else { return };
+        let t = match self.player.position() {
+            Some((What::Mix, t)) => t,
+            Some((What::Media(id), t)) => {
+                if id == self.top.media {
+                    self.top.at = t;
+                }
+                return;
+            }
+            None => return,
+        };
         self.playhead = t * self.tempo() / 60.0;
         let x = self.playhead as f32 * self.zoom - self.scroll.x;
         if self.drag.is_none() && (x > self.view.x - 10.0 || x < 0.0) {

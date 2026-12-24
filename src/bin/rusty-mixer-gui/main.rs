@@ -7,6 +7,7 @@ mod desk;
 mod edit;
 mod engine;
 mod look;
+mod markers;
 mod panels;
 mod player;
 mod project;

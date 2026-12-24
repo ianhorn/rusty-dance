@@ -16,12 +16,63 @@ pub const MUSIC: Stems = [true, true, true, false];
 pub struct Edit {
     /// Beats per minute, once there's a clip or it's been set.
     pub tempo: Option<f64>,
+    /// Whether that was chosen, and not just taken from the first song.
+    #[serde(default)]
+    pub tempo_chosen: bool,
     /// What songs are shifted to, if they are.
     pub key: Option<Key>,
     pub match_keys: bool,
     pub media: Vec<Media>,
     pub tracks: Vec<Track>,
     pub clips: Vec<Clip>,
+    /// Parts to be cut out.
+    #[serde(default)]
+    pub marks: Vec<Mark>,
+    /// Places to find again, in order.
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+}
+
+/// A named place on the timeline. It changes nothing that's heard.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub id: u64,
+    /// In beats of the mix, but not always on one.
+    pub at: f64,
+    pub name: String,
+}
+
+/// Moves markers along with the sound when `marks` are cut out of every track
+/// and the gaps closed.
+pub fn shift_markers(markers: &mut [Marker], marks: &[Mark]) {
+    for marker in markers {
+        let before = |m: &Mark| (marker.at.min(m.to as f64) - m.from as f64).max(0.0);
+        marker.at -= marks.iter().filter(|m| m.track.is_none()).map(before).sum::<f64>();
+    }
+}
+
+/// Part of the timeline marked to be cut out, in beats of the mix.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    pub from: usize,
+    pub to: usize,
+    /// Only on this track, or on all of them.
+    pub track: Option<usize>,
+}
+
+/// Adds a mark, joining it with any it touches on the same track.
+pub fn mark(marks: &mut Vec<Mark>, mut new: Mark) {
+    marks.retain(|m| {
+        let joins = m.track == new.track && m.from <= new.to && new.from <= m.to;
+        if joins {
+            (new.from, new.to) = (new.from.min(m.from), new.to.max(m.to));
+        }
+        !joins
+    });
+    if new.from < new.to {
+        marks.push(new);
+        marks.sort_by_key(|m| (m.from, m.track));
+    }
 }
 
 /// A song in the project.
@@ -39,6 +90,28 @@ pub struct Media {
     pub bpm: Option<f64>,
     /// The stretch marked to use, in seconds.
     pub mark: Option<(f64, f64)>,
+    /// Parts to leave out when it's used, in seconds.
+    #[serde(default)]
+    pub cuts: Vec<(f64, f64)>,
+    /// Places to find again. In seconds, unlike the timeline's.
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+}
+
+impl Media {
+    /// Leaves out this part too, joining it with any it touches.
+    pub fn cut(&mut self, a: f64, b: f64) {
+        let mut new = (a.min(b), a.max(b));
+        self.cuts.retain(|c| {
+            let joins = c.0 <= new.1 && new.0 <= c.1;
+            if joins {
+                new = (new.0.min(c.0), new.1.max(c.1));
+            }
+            !joins
+        });
+        self.cuts.push(new);
+        self.cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -132,15 +205,42 @@ impl Clip {
 /// Clears whatever is under the clips `over`, trimming or splitting it.
 pub fn cover(clips: &mut Vec<Clip>, over: &[u64], step: impl Fn(&Clip) -> Step, next_id: &mut u64) {
     let top: Vec<(usize, usize, usize)> = clips.iter().filter(|c| over.contains(&c.id)).map(|c| (c.track, c.at, c.end(step(c)))).collect();
+    clear(clips, &top, over, step, next_id);
+}
+
+/// Cuts out whatever is marked. What comes after moves up to close the gaps,
+/// or stays where it is.
+pub fn cut_out(clips: &mut Vec<Clip>, marks: &[Mark], close: bool, step: impl Fn(&Clip) -> Step, next_id: &mut u64) {
+    let tracks = clips.iter().map(|c| c.track + 1).max().unwrap_or(0);
+    let mut gone: Vec<(usize, usize, usize)> = Vec::new();
+    for track in 0..tracks {
+        // Marks for one track and for all of them can overlap.
+        let mut here: Vec<Mark> = Vec::new();
+        for m in marks.iter().filter(|m| m.track.is_none_or(|t| t == track)) {
+            mark(&mut here, Mark { track: None, ..*m });
+        }
+        gone.extend(here.iter().map(|m| (track, m.from, m.to)));
+    }
+    clear(clips, &gone, &[], step, next_id);
+    if close {
+        for c in clips {
+            c.at -= gone.iter().filter(|(track, _, to)| *track == c.track && *to <= c.at).map(|(_, from, to)| to - from).sum::<usize>();
+        }
+    }
+}
+
+/// Clears these stretches of tracks (track, from, to), except for the clips in
+/// `keep`.
+fn clear(clips: &mut Vec<Clip>, areas: &[(usize, usize, usize)], keep: &[u64], step: impl Fn(&Clip) -> Step, next_id: &mut u64) {
     let mut out = Vec::with_capacity(clips.len());
     for clip in clips.drain(..) {
-        if over.contains(&clip.id) {
+        if keep.contains(&clip.id) {
             out.push(clip);
             continue;
         }
         let (track, id, step) = (clip.track, clip.id, step(&clip));
         let mut left = vec![clip];
-        for (_, from, to) in top.iter().filter(|t| t.0 == track) {
+        for (_, from, to) in areas.iter().filter(|t| t.0 == track) {
             left = left
                 .into_iter()
                 .flat_map(|c| {
@@ -230,6 +330,30 @@ mod tests {
         let mut clips = vec![c, Clip { beats: 3, ..clip(9, 5, 3, 0) }];
         cover(&mut clips, &[9], |c| if c.id == 9 { EVEN } else { HALF }, &mut 3);
         assert_eq!(brief(&clips), [(1, 0, 100, 2), (3, 8, 104, 6), (9, 5, 100, 3)]);
+    }
+
+    #[test]
+    fn marks_join_and_cut_out() {
+        let at = |from, to, track| Mark { from, to, track };
+        let mut marks = Vec::new();
+        for m in [at(20, 24, None), at(4, 8, None), at(8, 12, None), at(22, 28, Some(1)), at(5, 5, Some(0))] {
+            mark(&mut marks, m);
+        }
+        assert_eq!(marks, [at(4, 12, None), at(20, 24, None), at(22, 28, Some(1))]);
+
+        let start = vec![clip(1, 0, 40, 0), clip(2, 6, 34, 1), clip(3, 40, 4, 1)];
+        let mut clips = start.clone();
+        cut_out(&mut clips, &marks, true, |_| EVEN, &mut 50);
+        // Track 0 loses 4..12 and 20..24; track 1 loses 4..12 and 20..28.
+        assert_eq!(brief(&clips), [(1, 0, 100, 4), (50, 4, 112, 8), (51, 12, 124, 16), (2, 4, 106, 8), (52, 12, 122, 12), (3, 24, 100, 4)]);
+        let mut clips = start;
+        cut_out(&mut clips, &marks, false, |_| EVEN, &mut 50);
+        assert_eq!(clips.iter().map(|c| c.at).collect::<Vec<_>>(), [0, 12, 24, 12, 28, 40]);
+
+        // Markers follow what's cut from every track; one inside goes to the cut.
+        let mut markers = [2.5, 10.0, 15.5, 26.0].map(|at| Marker { id: 0, at, name: String::new() });
+        shift_markers(&mut markers, &marks);
+        assert_eq!(markers.map(|m| m.at), [2.5, 4.0, 7.5, 14.0]);
     }
 
     #[test]

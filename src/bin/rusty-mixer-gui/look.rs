@@ -16,6 +16,10 @@ pub const TEXT: Color32 = Color32::from_rgb(224, 228, 235);
 pub const DIM: Color32 = Color32::from_rgb(146, 154, 168);
 pub const ACCENT: Color32 = Color32::from_rgb(58, 150, 221);
 pub const PLAYHEAD: Color32 = Color32::from_rgb(255, 140, 40);
+/// Markers to find places by.
+pub const MARKER: Color32 = Color32::from_rgb(95, 200, 125);
+/// What's marked to be cut out.
+pub const MARKED: Color32 = Color32::from_rgb(235, 70, 70);
 
 /// Characters of Windows' own icon font.
 pub mod icon {
@@ -24,7 +28,9 @@ pub mod icon {
     pub const CUT: &str = "\u{E8C6}";
     pub const DOWN: &str = "\u{E70D}";
     pub const FIT: &str = "\u{E9A6}";
+    pub const FLAG: &str = "\u{E7C1}";
     pub const GRIP: &str = "\u{E7C2}";
+    pub const MARK: &str = "\u{E7E6}";
     pub const MORE: &str = "\u{E712}";
     pub const PLAY: &str = "\u{E768}";
     pub const PLAY_SOLID: &str = "\u{F5B0}";

@@ -5,9 +5,10 @@ use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Sense, Stroke
 use rusty_mixer::{make::clock, plan::Part};
 
 use crate::{
-    desk::{Auto, Command, Desk, Source, State, Tool},
-    edit::{MUSIC, Stems},
+    desk::{Auto, Command, Desk, Source, State, Tool, describe_speed},
+    edit::{MUSIC, Media, Stems},
     look::{self, icon},
+    markers,
     player::What,
     timeline, wave,
 };
@@ -56,6 +57,14 @@ pub fn commands(desk: &mut Desk, ui: &mut egui::Ui, list: &[Command]) {
             Command::CloseGap => ("Delete and close the gap", "Shift+Del"),
             Command::SelectAll => ("Select all", "Ctrl+A"),
             Command::Split => ("Split at the playhead", "S"),
+            Command::DropMarker => ("Drop a marker", "M"),
+            Command::NextMarker => ("Go to the next marker", "Shift+M"),
+            Command::PreviousMarker => ("Go to the previous marker", "Ctrl+Shift+M"),
+            Command::CutFrom => ("Start a part to cut out", "I"),
+            Command::CutTo => ("End the part to cut out", "O"),
+            Command::CutOut => ("Cut out what's marked", "Enter"),
+            Command::CutOutSilent => ("Cut out, leaving silence", "Shift+Enter"),
+            Command::ClearMarks => ("Keep what's marked after all", ""),
         };
         if ui.add_enabled(desk.can(*command), egui::Button::new(label).shortcut_text(key)).clicked() {
             desk.run(*command);
@@ -111,6 +120,10 @@ impl Desk {
                     commands(self, ui, &[Cut, Copy, Paste, Duplicate, Delete, CloseGap]);
                     ui.separator();
                     commands(self, ui, &[Split, SelectAll]);
+                    ui.separator();
+                    commands(self, ui, &[DropMarker, NextMarker, PreviousMarker]);
+                    ui.separator();
+                    commands(self, ui, &[CutFrom, CutTo, CutOut, CutOutSilent, ClearMarks]);
                 });
                 ui.menu_button("Auto mix", |ui| {
                     let whole = self.whole_songs();
@@ -308,9 +321,25 @@ impl Desk {
         };
         let Some(media) = self.media(source.media).cloned() else { return };
         let tint = self.tint(source.media);
+        self.look_at(source.media);
+        if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(ui.max_rect()) {
+            self.on_top = true;
+        }
         ui.horizontal(|ui| {
             look::title(ui, "Source");
-            ui.add(egui::Label::new(RichText::new(&media.name).color(look::DIM)).truncate());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ending = self.top.cut_from.is_some();
+                let hint = if ending { "End the part to leave out here (O)" } else { "Start a part to leave out here (I). Or pick the cut marker (X) and drag" };
+                if look::icon_button(ui, icon::MARK, hint).clicked() {
+                    self.run(if ending { Command::CutTo } else { Command::CutFrom });
+                }
+                if look::icon_button(ui, icon::FLAG, "Drop a marker in this song (M)").clicked() {
+                    self.run(Command::DropMarker);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&media.name).color(look::DIM)).truncate());
+                });
+            });
         });
         ui.horizontal(|ui| {
             let mut stems = source.stems;
@@ -328,16 +357,36 @@ impl Desk {
             }
         });
         let playing = self.player.position().and_then(|(w, t)| (w == What::Media(source.media)).then_some(t));
-        let height = (ui.available_height() - 44.0).max(50.0);
+        let mut media = self.media(source.media).cloned().unwrap_or(media);
+        // Markers and what's cut have a strip of their own, when there are any.
+        let strip = if media.markers.is_empty() && media.cuts.is_empty() { 0.0 } else { markers::LANE };
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
+        let (lane, _) = ui.allocate_exact_size(vec2(ui.available_width().max(100.0), strip), egui::Sense::hover());
+        let height = (ui.available_height() - 44.0 - gap).max(50.0);
+        let cutting = self.top.drag.or(self.top.cut_from.map(|from| (from.min(self.top.at), from.max(self.top.at))));
+        let cuts: Vec<(f64, f64)> = media.cuts.iter().copied().chain(cutting).collect();
+        let here = playing.or((self.top.at > 0.0).then_some(self.top.at));
         let shape = |a: f32, b: f32| loaded.shape(source.stems, a, b);
-        let picked = wave::show(ui, &shape, loaded.seconds(), media.mark, playing, height, tint.bright);
+        let picked = wave::show(ui, &shape, loaded.seconds(), media.mark, &cuts, here, height, tint.bright);
+        ui.spacing_mut().item_spacing.y = gap;
+        self.song_marks(ui, lane, height, &mut media, loaded.seconds());
         let set_mark = |desk: &mut Desk, mark| {
             if let Some(m) = desk.project.edit.media.iter_mut().find(|m| m.id == source.media) {
                 m.mark = mark;
             }
         };
         if let Some((a, b)) = picked.dragged.filter(|(a, b)| b - a > 0.05) {
-            set_mark(self, Some((a, b)));
+            if self.tool == Tool::Mark {
+                self.top.drag = Some((a, b));
+            } else {
+                set_mark(self, Some((a, b)));
+            }
+        }
+        if picked.done
+            && let Some((a, b)) = self.top.drag.take()
+            && let Some(m) = self.song_mut(source.media)
+        {
+            m.cut(a, b);
         }
         if let Some(t) = picked.clicked {
             self.listen(source, t);
@@ -376,6 +425,43 @@ impl Desk {
         });
     }
 
+    /// A song's own markers, and handles for the parts of it to leave out.
+    fn song_marks(&mut self, ui: &mut egui::Ui, lane: egui::Rect, height: f32, media: &mut Media, seconds: f64) {
+        if lane.height() == 0.0 {
+            return;
+        }
+        let x_of = |t: f64| lane.left() + (t / seconds) as f32 * lane.width();
+        let mut remove = None;
+        for (i, (a, b)) in media.cuts.iter().enumerate() {
+            let band = egui::Rect::from_x_y_ranges(x_of(*a)..=x_of(*b).max(x_of(*a) + 6.0), lane.top() + 1.0..=lane.bottom());
+            let response = ui.interact(band, ui.scope_id().with(("cut", i)), egui::Sense::click());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Part to leave out"));
+            ui.painter().rect_filled(band, 2.0, look::MARKED.gamma_multiply(if response.hovered() { 1.0 } else { 0.7 }));
+            if response.on_hover_text(format!("{} – {} is left out when you add this song. Click to keep it after all", clock(*a), clock(*b))).clicked() {
+                remove = Some(i);
+            }
+        }
+        let on = markers::Lane {
+            area: lane,
+            below: egui::Rect::from_min_size(lane.left_bottom(), vec2(lane.width(), height)),
+            x_of: &x_of,
+            per_point: seconds / f64::from(lane.width()),
+            time: &|at| clock(at),
+        };
+        let go = markers::show(ui, &on, &mut media.markers, &mut self.naming);
+        media.markers.iter_mut().for_each(|m| m.at = m.at.min(seconds));
+        if let Some(i) = remove {
+            media.cuts.remove(i);
+        }
+        let (cuts, places) = (media.cuts.clone(), media.markers.clone());
+        if let Some(m) = self.song_mut(media.id) {
+            (m.cuts, m.markers) = (cuts, places);
+        }
+        if let Some(at) = go {
+            self.go_to_top(at);
+        }
+    }
+
     // The selected clips, or the project if there aren't any
 
     fn clip_panel(&mut self, ui: &mut egui::Ui) {
@@ -389,6 +475,13 @@ impl Desk {
         let len = self.end_of(&clip) - clip.at;
         if count == 1 {
             ui.weak(format!("Starts at {} · lasts {}", clock(self.seconds(clip.at as f64)), clock(self.seconds(len as f64))));
+        }
+        if let Some(speed) = describe_speed(self.speed(clip.media)) {
+            ui.add_space(2.0);
+            ui.label(format!("Plays {speed} than recorded, to match the project's {:.0} BPM.", self.tempo()));
+            if ui.button("Match the project to this song").on_hover_text("Plays this song at its own speed and in its own key. The others follow it").clicked() {
+                self.follow_song(clip.media);
+            }
         }
         let mut new = clip.clone();
         ui.add_space(4.0);
@@ -464,16 +557,28 @@ impl Desk {
     fn tools(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            for (tool, glyph, label) in [(Tool::Select, icon::POINTER, "Select and move (V)"), (Tool::Razor, icon::CUT, "Razor: click a clip to cut it (C)")] {
+            for (tool, glyph, label) in [(Tool::Select, icon::POINTER, "Select and move (V)"), (Tool::Razor, icon::CUT, "Razor: click a clip to cut it (C)"), (Tool::Mark, icon::MARK, "Mark parts to cut out (X)")] {
                 if look::icon_toggle(ui, glyph, label, self.tool == tool).clicked() {
                     self.tool = tool;
                 }
+            }
+            if look::icon_button(ui, icon::FLAG, "Drop a marker at the playhead (M)").clicked() {
+                self.run(Command::DropMarker);
             }
             ui.separator();
             let label = if self.snap_bars { "Snap to bars" } else { "Snap to beats" };
             let mut bars = self.snap_bars;
             if look::pill(ui, label, &mut bars, look::ACCENT).on_hover_text("Bars keep everything lined up. Switch to beats to cut finer").clicked() {
                 self.snap_bars = bars;
+            }
+            let marks = self.project.edit.marks.len();
+            if marks > 0 {
+                let button = egui::Button::new(RichText::new(format!("Cut out {marks} marked")).color(Color32::WHITE)).fill(look::MARKED.gamma_multiply(0.75));
+                if ui.add(button).on_hover_text("Removes what's marked and closes the gaps (Enter)").clicked() {
+                    self.run(Command::CutOut);
+                }
+                let more = look::icon_button(ui, icon::MORE, "More for marks");
+                egui::Popup::menu(&more).show(|ui| commands(self, ui, &[Command::CutOut, Command::CutOutSilent, Command::ClearMarks]));
             }
             // In the middle whatever is on either side.
             let middle = ui.max_rect().center().x - 95.0;
@@ -488,6 +593,7 @@ impl Desk {
                 if any && !mix && !self.play_when_ready {
                     self.player.stop();
                 }
+                self.on_top = false;
                 self.play_or_stop();
             }
             ui.add_space(4.0);
@@ -524,12 +630,16 @@ impl Desk {
                 ("Working out the mix…".into(), look::TEXT)
             } else if self.engine.missing > 0 {
                 ("Getting the sound ready…".into(), look::DIM)
+            } else if self.mark_from.is_some() || self.top.cut_from.is_some() {
+                ("Cutting from here. Press O where the part to cut out ends, or Esc to cancel.".into(), look::TEXT)
+            } else if self.tool == Tool::Mark {
+                ("Drag over what to cut out: on a track for just that one, or on the times above for all. Click a mark to remove it. Enter cuts.".into(), look::DIM)
             } else if self.tool == Tool::Razor {
                 ("Click a clip to cut it. Press V to go back to moving clips.".into(), look::DIM)
             } else if self.project.edit.clips.is_empty() {
                 (String::new(), look::DIM)
             } else {
-                ("Drag clips to move them, or their ends to trim. Alt-drag copies. S splits at the playhead. Shift-click selects several.".into(), look::DIM)
+                ("Drag clips to move them, or their ends to trim. Alt-drag copies. S splits at the playhead. M drops a marker. I and O mark a part to cut out.".into(), look::DIM)
             };
             ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).truncate());
         });

@@ -35,15 +35,18 @@ pub struct Picked {
     pub dragged: Option<(f64, f64)>,
     /// Clicked without dragging, at this time.
     pub clicked: Option<f64>,
+    /// Dragging has just stopped.
+    pub done: bool,
 }
 
 /// Draws the waveform of a track `seconds` long, the `chosen` stretch
-/// highlighted and the playhead at `playing`.
+/// highlighted, the `cuts` in red, and the playhead at `playing`.
 pub fn show(
     ui: &mut egui::Ui,
     shape: &dyn Fn(f32, f32) -> [f32; 2],
     seconds: f64,
     chosen: Option<(f64, f64)>,
+    cuts: &[(f64, f64)],
     playing: Option<f64>,
     height: f32,
     color: Color32,
@@ -100,15 +103,21 @@ pub fn show(
         painter.line_segment([Pos2::new(x, top), Pos2::new(x, bottom)], Stroke::new(1.0, wave));
     }
 
+    for (a, b) in cuts {
+        let span = Rect::from_x_y_ranges(x_of(*a)..=x_of(*b), rect.y_range());
+        painter.rect_filled(span, 0.0, look::MARKED.gamma_multiply(0.38));
+    }
+
     if let Some(t) = playing {
         let x = x_of(t);
         painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(2.0, PLAYHEAD));
     }
 
-    let mut picked = Picked::default();
+    let mut picked = Picked { done: response.drag_stopped(), ..Default::default() };
     let start_id = response.id.with("drag start");
+    // From where the mouse went down: it's only a drag once it has moved some.
     if response.drag_started()
-        && let Some(p) = response.interact_pointer_pos()
+        && let Some(p) = ui.input(|i| i.pointer.press_origin())
     {
         ui.data_mut(|d| d.insert_temp(start_id, t_of(p.x)));
     }

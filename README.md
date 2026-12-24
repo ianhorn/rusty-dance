@@ -95,6 +95,9 @@ Right-click a song and choose **Show its files** to see them.
 **Source.** Click a song, or one of its pieces, to see it here. Click the
 waveform to listen from there, or drag across it to mark the stretch to use.
 The buttons choose which pieces are included. The voice starts switched off.
+Markers and parts to cut out work here too, with the same keys as below: they go
+in whichever you used last, the song or the timeline. The parts you mark are
+left out each time you add the song, and its markers show on its clips.
 
 **Timeline.** Drag songs, pieces or marked stretches onto the tracks. Clips on
 different tracks play on top of each other. Dropping a clip on another covers
@@ -104,9 +107,23 @@ the voice taken out, which is cleaner than the separate pieces.
 Select a clip to set its volume, fades and pieces. Each track has its own volume,
 mute (M) and solo (S). You can change things while the mix is playing.
 
+**Cutting parts out.** Pick the cut marker (X) and drag over what you don't want: on
+a track for just that track, or along the times above for all of them. Or press
+I while listening where the part starts, and O where it ends. Mark as many
+as you like, then press Enter to cut them all out and close the gaps, or
+Shift+Enter to leave silence. Drag a mark's end to adjust it; click it with the
+cut marker to remove it.
+
+**Markers.** Press M to drop a marker at the playhead, also while listening, to
+find a place again. Markers change nothing you hear. Click one to go there, drag
+it to move it, double-click to name it, and right-click to delete it. Clips you
+drag snap to them, to the nearest beat.
+
 Everything keeps to whole bars; switch **Snap to bars** off to work in beats.
 The first song placed sets the project's tempo and key, and the rest are matched
-to it. With nothing selected, you can change the tempo at the right.
+to it, so they can play faster or slower than recorded. Select a clip to see how
+much, and to match the project to that song instead. With nothing selected, you
+can change the tempo at the right.
 
 **Auto mix** puts a mashup or a blend on the timeline as clips you can change.
 **Export** saves the mix as MP3 or WAV, or each track as a WAV.
@@ -115,7 +132,11 @@ to it. With nothing selected, you can change the tempo at the right.
 |---|---|
 | Space | Play or stop |
 | S | Split at the playhead |
-| C, V | Razor, select |
+| C, X, V | Razor, cut marker, select |
+| M | Drop a marker |
+| Shift+M, Ctrl+Shift+M | Next marker, previous marker |
+| I, O | Start and end a part to cut out |
+| Enter, Shift+Enter | Cut out what's marked, or leave silence |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Ctrl+X, Ctrl+C, Ctrl+V, Ctrl+D | Cut, copy, paste, duplicate |
 | Delete, Shift+Delete | Delete, delete and close the gap |
