@@ -160,7 +160,7 @@ impl Desk {
             painter.text(pos2(x + 4.0, ruler.top() + 5.0), Align2::LEFT_TOP, clock(self.seconds(beat as f64)), FontId::proportional(11.0), look::DIM);
         }
         for m in self.project.edit.marks.iter().filter(|m| m.track.is_none()) {
-            let band = Rect::from_x_y_ranges(place.x(m.from as f64)..=place.x(m.to as f64), ruler.bottom() - 6.0..=ruler.bottom());
+            let band = Rect::from_x_y_ranges(place.x(m.from)..=place.x(m.to), ruler.bottom() - 6.0..=ruler.bottom());
             painter.rect_filled(band, 0.0, look::MARKED);
         }
         let x = place.x(self.playhead);
@@ -185,7 +185,7 @@ impl Desk {
             && let (Some(from), Some(to)) = (ui.input(|i| i.pointer.press_origin()), response.interact_pointer_pos())
         {
             let area = Rect::from_two_pos(from, to);
-            let inside = |c: &&Clip| place.clip(c.at as f64, self.end_of(c) as f64, c.track as f32).intersects(area);
+            let inside = |c: &&Clip| place.clip(c.at, self.end_of(c), c.track as f32).intersects(area);
             self.selected = self.project.edit.clips.iter().filter(inside).map(|c| c.id).collect();
             let painter = ui.painter_at(place.body).with_layer_id(egui::LayerId::new(egui::Order::Foreground, id));
             painter.rect(area, 2.0, look::ACCENT.gamma_multiply(0.15), Stroke::new(1.0, look::ACCENT), StrokeKind::Inside);
@@ -210,7 +210,7 @@ impl Desk {
         order.sort_by_key(|c| self.selected.contains(&c.id));
         for clip in &order {
             let end = self.end_of(clip);
-            let rect = place.clip(clip.at as f64, end as f64, clip.track as f32);
+            let rect = place.clip(clip.at, end, clip.track as f32);
             let dragging = self.drag.as_ref().is_some_and(|d| d.clip == clip.id);
             if !rect.intersects(place.body) && !dragging {
                 continue;
@@ -265,7 +265,7 @@ impl Desk {
             painter.rect(area, 0.0, look::MARKED.gamma_multiply(0.38), Stroke::new(1.5, look::MARKED), StrokeKind::Inside);
         };
         for m in &self.project.edit.marks {
-            show(m.from as f64, m.to as f64, m.track);
+            show(m.from, m.to, m.track);
         }
         if let Some(from) = self.mark_from {
             show(from.min(self.playhead), from.max(self.playhead), None);
@@ -278,7 +278,7 @@ impl Desk {
     fn draw_marks_with(&mut self, ui: &egui::Ui, response: &Response, track_at: impl Fn(Pos2) -> Option<Option<usize>>, place: &Place) {
         // The ones for a single track are on top of the ones for all.
         let find = |marks: &[Mark], p: Pos2, reach: f32| {
-            let here = |m: &Mark| place.x(m.from as f64) - reach <= p.x && p.x <= place.x(m.to as f64) + reach;
+            let here = |m: &Mark| place.x(m.from) - reach <= p.x && p.x <= place.x(m.to) + reach;
             let track = track_at(p)?;
             let mut found = [track, None].into_iter().filter_map(|t| marks.iter().position(|m| m.track == t && here(m)));
             found.next()
@@ -347,9 +347,8 @@ impl Desk {
     }
 
     fn razor_at(&self, clip: &Clip, beat: f64) -> f64 {
-        let step = self.step(clip.media).mix as f64;
-        let into = ((self.snap(beat) - clip.at as f64) / step).round() * step;
-        clip.at as f64 + into
+        let step = self.step(clip).mix;
+        clip.at + ((self.snap(beat) - clip.at) / step).round() * step
     }
 
     fn touch_clip(&mut self, ui: &egui::Ui, clip: &Clip, rect: Rect, response: Response, place: &Place) {
@@ -436,14 +435,14 @@ impl Desk {
         let Some(clip) = self.clip(id).cloned() else { return };
         // Not next_id: that would reuse numbers copies are given below.
         let mut fresh = next_id;
-        let step = self.step(clip.media);
+        let step = self.step(&clip);
         let (len, by) = (clip.len(step), beat - origin.0);
         match grab {
             Grab::Whole => {
                 let moving: Vec<Clip> = self.project.edit.clips.iter().filter(|c| self.selected.contains(&c.id)).cloned().collect();
-                let first = moving.iter().map(|c| c.at).min().unwrap_or(0) as i64;
-                let at = self.pull(clip.at as f64 + by, Some(len as f64), &self.selected);
-                let along = (at.round() as i64 - clip.at as i64).max(-first);
+                let first = moving.iter().map(|c| c.at).fold(f64::MAX, f64::min);
+                let at = self.pull(clip.at + by, Some(len), &self.selected);
+                let along = (at - clip.at).max(-first);
                 let (top, bottom) = (moving.iter().map(|c| c.track).min().unwrap_or(0) as i64, moving.iter().map(|c| c.track).max().unwrap_or(0) as i64);
                 // As far as one new track, below the last.
                 let down = (track.floor() as i64 - origin.1.floor() as i64).clamp(-top, self.project.edit.tracks.len() as i64 - bottom);
@@ -456,7 +455,7 @@ impl Desk {
                     }
                 }
                 for c in self.project.edit.clips.iter_mut().filter(|c| self.selected.contains(&c.id)) {
-                    c.at = (c.at as i64 + along) as usize;
+                    c.at += along;
                     c.track = (c.track as i64 + down) as usize;
                 }
                 self.project.next_id = fresh;
@@ -465,22 +464,23 @@ impl Desk {
             Grab::Start | Grab::End => {
                 // Trimming stops at the next clip along.
                 let others = || self.project.edit.clips.iter().filter(|c| c.id != id && c.track == clip.track);
-                let steps = |beats: f64| (beats / step.mix as f64).round() as i64;
-                let all = (len / step.mix) as i64;
+                let steps = |beats: f64| (beats / step.mix).round() as i64;
+                let whole = |beats: f64| (beats / step.mix + 1e-4) as usize;
+                let all = (clip.beats / step.song).max(1) as i64;
                 let mut new = clip.clone();
                 if grab == Grab::Start {
-                    let wall = others().map(|c| self.end_of(c)).filter(|e| *e <= clip.at).max().unwrap_or(0);
-                    let back = ((clip.at - wall) / step.mix).min(clip.first / step.song) as i64;
-                    let by = steps(self.pull(clip.at as f64 + by, None, &[id]) - clip.at as f64).clamp(-back, all - 1);
-                    new.at = (clip.at as i64 + by * step.mix as i64) as usize;
+                    let wall = others().map(|c| self.end_of(c)).filter(|e| *e <= clip.at + 1e-4).fold(0.0, f64::max);
+                    let back = whole((clip.at - wall).max(0.0)).min(clip.first / step.song) as i64;
+                    let by = steps(self.pull(clip.at + by, None, &[id]) - clip.at).clamp(-back, all - 1);
+                    new.at = (clip.at + by as f64 * step.mix).max(0.0);
                     new.first = (clip.first as i64 + by * step.song as i64) as usize;
                     new.beats = (all - by) as usize * step.song;
                 } else {
                     let end = clip.at + len;
-                    let wall = others().map(|c| c.at).filter(|at| *at >= end).min().unwrap_or(usize::MAX);
+                    let wall = others().map(|c| c.at).filter(|at| *at >= end - 1e-4).fold(1e9, f64::min);
                     let left = self.loaded(clip.media).map_or(0, |l| (l.song.beats.beats.len() - 1).saturating_sub(clip.first + clip.beats)) / step.song;
-                    let on = ((wall - end) / step.mix).min(left) as i64;
-                    let by = steps(self.pull(end as f64 + by, None, &[id]) - end as f64).clamp(1 - all, on);
+                    let on = whole((wall - end).max(0.0)).min(left) as i64;
+                    let by = steps(self.pull(end + by, None, &[id]) - end).clamp(1 - all, on);
                     new.beats = (all + by) as usize * step.song;
                 }
                 if let Some(c) = self.project.edit.clips.iter_mut().find(|c| c.id == id) {
@@ -495,7 +495,7 @@ impl Desk {
     fn pull(&self, beat: f64, len: Option<f64>, moving: &[u64]) -> f64 {
         let near = f64::from(PULL / self.zoom);
         let still = self.project.edit.clips.iter().filter(|c| !moving.contains(&c.id));
-        let edges = still.flat_map(|c| [c.at as f64, self.end_of(c) as f64]).chain([self.playhead.round()]).chain(self.project.edit.markers.iter().map(|m| m.at.round()));
+        let edges = still.flat_map(|c| [c.at, self.end_of(c)]).chain([self.playhead.round()]).chain(self.project.edit.markers.iter().map(|m| m.at.round()));
         let spots = edges.flat_map(|e| [Some(e), len.map(|len| e - len)]).flatten().filter(|e| *e >= 0.0);
         let best = spots.min_by(|a, b| (a - beat).abs().total_cmp(&(b - beat).abs())).filter(|e| (e - beat).abs() < near);
         let grid = self.snap(beat);
@@ -507,18 +507,18 @@ impl Desk {
         let Some(source) = egui::DragAndDrop::payload::<Source>(ui.ctx()).map(|s| *s) else { return };
         let Some(p) = ui.input(|i| i.pointer.latest_pos()).filter(|p| place.body.contains(*p)) else { return };
         let len = self.clips_of(source).1;
-        if len == 0 {
+        if len == 0.0 {
             return;
         }
         let at = self.pull(place.beat(p.x), None, &[]);
         let track = (place.track(p.y) as usize).min(self.project.edit.tracks.len());
-        let ghost = place.clip(at, at + len as f64, track as f32);
+        let ghost = place.clip(at, at + len, track as f32);
         let tint = self.tint(source.media);
         let painter = ui.painter_at(place.body);
         painter.rect(ghost, 5.0, tint.middle.gamma_multiply(0.6), Stroke::new(2.0, tint.bright), StrokeKind::Inside);
         if ui.input(|i| i.pointer.any_released()) {
             egui::DragAndDrop::clear_payload(ui.ctx());
-            self.place(source, at as usize, track);
+            self.place(source, at, track);
         }
     }
 
@@ -561,10 +561,7 @@ impl Desk {
         if clip.fade_out > 0.0 {
             painter.line_segment([pos2(rect.right() - beats(clip.fade_out), wave.top()), wave.right_bottom()], line);
         }
-        let title = match panels::describe(clip.stems) {
-            Some(pieces) => format!("{pieces} · {name}"),
-            None => name.to_string(),
-        };
+        let title = format!("{} · {name}", panels::describe(clip.stems));
         // Kept in sight when the start of the clip is scrolled away.
         let at = pos2(seen.left().max(rect.left()) + 6.0, header.center().y);
         ui.painter_at(header.shrink2(vec2(4.0, 0.0))).text(at, Align2::LEFT_CENTER, title, look::bold(11.5), Color32::from_white_alpha(if heard { 255 } else { 120 }));

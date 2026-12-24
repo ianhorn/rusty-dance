@@ -31,16 +31,19 @@ fn stem_hint(part: Part) -> &'static str {
     }
 }
 
-/// The pieces that play, unless it's the usual everything but the voice.
-pub fn describe(stems: Stems) -> Option<String> {
+/// What everything but the voice is called.
+const NO_VOCALS: &str = "No vocals";
+
+/// The pieces that play.
+pub fn describe(stems: Stems) -> String {
     if stems == MUSIC {
-        return None;
+        return NO_VOCALS.into();
     }
     if stems == [true; 4] {
-        return Some("With vocals".into());
+        return "With vocals".into();
     }
     let names: Vec<&str> = Part::ALL.into_iter().zip(stems).filter(|(_, on)| *on).map(|(p, _)| stem_name(p)).collect();
-    Some(if names.is_empty() { "Silent".into() } else { names.join(" + ") })
+    if names.is_empty() { "Silent".into() } else { names.join(" + ") }
 }
 
 /// Menu items for these commands, with their keys.
@@ -90,6 +93,7 @@ impl Desk {
         egui::Panel::top("tools").exact_size(46.0).resizable(false).frame(frame(look::RIBBON, 10, 4)).show(ui, |ui| self.tools(ui));
         egui::CentralPanel::default().frame(frame(look::BACK, 0, 0)).show(ui, |ui| self.timeline(ui));
         self.auto_dialog(ui.ctx().clone());
+        self.save_as_dialog(ui.ctx().clone());
     }
 
     fn menus(&mut self, ui: &mut egui::Ui) {
@@ -102,6 +106,16 @@ impl Desk {
                 ui.menu_button("File", |ui| {
                     if ui.add(egui::Button::new("Import songs…").shortcut_text("Ctrl+I")).clicked() {
                         self.pick_songs();
+                    }
+                    if ui.button("Import a split song…").on_hover_text("Choose a folder of pieces saved by rusty-mixer. They aren't split again").clicked() {
+                        self.pick_split_song();
+                    }
+                    ui.separator();
+                    if ui.add(egui::Button::new("Save").shortcut_text("Ctrl+S")).clicked() {
+                        self.save_now();
+                    }
+                    if ui.add(egui::Button::new("Save as…").shortcut_text("Ctrl+Shift+S")).on_hover_text("Makes a separate copy of the project to carry on with").clicked() {
+                        self.ask_save_as();
                     }
                     if ui.button("Open the project's folder").clicked() {
                         let _ = std::process::Command::new("explorer").arg(self.dir()).spawn();
@@ -189,7 +203,7 @@ impl Desk {
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Import songs"));
             let edge = if response.hovered() { look::ACCENT } else { look::LINE };
             ui.painter().rect(rect, 8.0, look::BACK, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
-            let text = "Drop songs here, or click to choose them.\n\nEach one is copied into the project and split into drums, bass, other and vocals. That takes a minute or so the first time.";
+            let text = "Drop songs here, or click to choose them.\n\nEach one is copied into the project and split into drums, bass, other and vocals. That takes a minute or so, once. A folder of a song that's already split works too.";
             ui.scope_builder(UiBuilder::new().max_rect(rect.shrink(18.0)).layout(Layout::top_down(Align::Center)), |ui| {
                 ui.add_space((rect.height() * 0.5 - 80.0).max(0.0));
                 ui.add(egui::Label::new(RichText::new(text).color(look::DIM)).selectable(false));
@@ -213,7 +227,8 @@ impl Desk {
         let Some(name) = self.media(id).map(|m| m.name.clone()) else { return };
         let (about, bad) = match self.songs.get(&id) {
             Some(State::Ready(l)) => (format!("{:.0} BPM · {} · {}", l.song.bpm, l.song.key, clock(l.seconds())), false),
-            Some(State::Preparing(since)) => (format!("Splitting into pieces… {}s", since.elapsed().as_secs()), false),
+            Some(State::Preparing(_, true)) => ("Already split. Loading it…".into(), false),
+            Some(State::Preparing(since, false)) => (format!("Splitting into pieces… {}s", since.elapsed().as_secs()), false),
             Some(State::Failed(why)) => (why.clone(), true),
             Some(State::Waiting) | None => ("Waiting its turn".into(), false),
         };
@@ -234,6 +249,7 @@ impl Desk {
             }
         });
         if whole && !self.folded.contains(&id) {
+            self.media_row(ui, id, MUSIC, NO_VOCALS, None, false);
             for (i, part) in Part::ALL.into_iter().enumerate() {
                 self.media_row(ui, id, std::array::from_fn(|j| i == j), stem_name(part), None, false);
             }
@@ -244,7 +260,7 @@ impl Desk {
     fn media_row(&mut self, ui: &mut egui::Ui, id: u64, stems: Stems, name: &str, about: Option<(&str, bool)>, folds: bool) -> egui::Response {
         let source = Source { media: id, stems };
         let ready = self.loaded(id).is_some();
-        let chosen = self.source.is_some_and(|s| s.media == id && (s.stems == stems || about.is_some() && !self.folded.is_empty() && self.folded.contains(&id)));
+        let chosen = self.source.is_some_and(|s| s.media == id && if about.is_some() { !folds || self.folded.contains(&id) } else { s.stems == stems });
         let height = if about.is_some() { 40.0 } else { 24.0 };
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), if ready { Sense::click_and_drag() } else { Sense::click() });
         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ready, chosen, name));
@@ -405,7 +421,7 @@ impl Desk {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if look::small(ui, icon::ADD, "Add at playhead", true).on_hover_text("On the first track with room for it").clicked() {
-                    let at = self.snap(self.playhead) as usize;
+                    let at = self.snap(self.playhead);
                     self.place_free(source, at);
                 }
                 let handle = look::small_drag(ui, icon::GRIP, "Drag to timeline");
@@ -474,12 +490,19 @@ impl Desk {
         ui.add(egui::Label::new(RichText::new(name).font(look::bold(13.5)).color(tint.bright)).truncate());
         let len = self.end_of(&clip) - clip.at;
         if count == 1 {
-            ui.weak(format!("Starts at {} · lasts {}", clock(self.seconds(clip.at as f64)), clock(self.seconds(len as f64))));
+            ui.weak(format!("Starts at {} · lasts {}", clock(self.seconds(clip.at)), clock(self.seconds(len))));
         }
-        if let Some(speed) = describe_speed(self.speed(clip.media)) {
-            ui.add_space(2.0);
-            ui.label(format!("Plays {speed} than recorded, to match the project's {:.0} BPM.", self.tempo()));
-            if ui.button("Match the project to this song").on_hover_text("Plays this song at its own speed and in its own key. The others follow it").clicked() {
+        ui.add_space(2.0);
+        let mut matched = clip.matched;
+        let hint = "On: bends this song to the speed and key of the mix, so it can play along with other songs. Off: it plays as recorded";
+        if look::pill(ui, "Match the mix", &mut matched, look::ACCENT).on_hover_text(hint).clicked() {
+            let ids = self.selected.clone();
+            self.set_matched(&ids, matched);
+            return;
+        }
+        if let Some(speed) = describe_speed(self.speed(&clip)) {
+            ui.label(format!("Plays {speed} than recorded, to match {:.0} BPM.", self.tempo()));
+            if ui.button("Match the mix to this song").on_hover_text("Plays this song at its own speed and in its own key. Other matched clips follow it").clicked() {
                 self.follow_song(clip.media);
             }
         }
@@ -598,7 +621,7 @@ impl Desk {
             }
             ui.add_space(4.0);
             ui.label(RichText::new(clock(self.seconds(self.playhead))).font(look::bold(18.0)));
-            ui.weak(format!("/ {}", clock(self.seconds(self.end() as f64))));
+            ui.weak(format!("/ {}", clock(self.seconds(self.end()))));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let level = self.player.peak();
                 self.meter = level.max(self.meter * 0.86);
@@ -643,6 +666,52 @@ impl Desk {
             };
             ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).truncate());
         });
+    }
+
+    fn save_as_dialog(&mut self, ctx: egui::Context) {
+        let Some(mut to) = self.save_as.take() else { return };
+        let (mut go, mut cancel) = (false, false);
+        let shown = egui::Modal::new(egui::Id::unique("save as")).show(&ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new("Save as").font(look::bold(18.0)));
+            ui.weak(format!("Makes a new project with its own copy of the songs, and opens it. {} stays as it is now.", self.name()));
+            ui.add_space(8.0);
+            ui.add_enabled_ui(!to.copying, |ui| {
+                let field = ui.add(egui::TextEdit::singleline(&mut to.name).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
+                field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "New name"));
+                go = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    if ui.link("Change…").clicked()
+                        && let Some(folder) = rfd::FileDialog::new().set_title("Where to keep the new project").set_directory(&to.folder).pick_folder()
+                    {
+                        to.folder = folder;
+                    }
+                    ui.add(egui::Label::new(RichText::new(format!("In {}", to.folder.display())).size(12.0).color(look::DIM)).truncate());
+                });
+            });
+            if let Some(problem) = &to.problem {
+                ui.colored_label(ui.visuals().error_fg_color, problem);
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if to.copying {
+                    ui.spinner();
+                    ui.label("Copying the songs…");
+                    return;
+                }
+                let button = egui::Button::new(RichText::new("Save copy").color(Color32::WHITE)).fill(look::ACCENT);
+                go |= ui.add_enabled(!to.name.trim().is_empty(), button).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        // It can't be stopped part way through copying.
+        if to.copying || !cancel && !shown.should_close() || go {
+            go &= !to.copying && !to.name.trim().is_empty();
+            self.save_as = Some(to);
+            if go {
+                self.start_save_as();
+            }
+        }
     }
 
     fn auto_dialog(&mut self, ctx: egui::Context) {

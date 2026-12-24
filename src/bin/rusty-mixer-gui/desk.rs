@@ -22,7 +22,7 @@ use crate::{
     edit::{self, Clip, Edit, Mark, Media, Step, Stems, Track as Lane},
     engine::{self, Engine, Sound, Span},
     look, markers, player::{Player, Track, What},
-    project::{self, Loaded, Project},
+    project::{self, Loaded, Project, Split},
     root,
 };
 
@@ -34,17 +34,19 @@ pub fn describe_speed(speed: f64) -> Option<String> {
 
 pub enum State {
     Waiting,
-    Preparing(Instant),
+    /// Since when, and whether it was split before.
+    Preparing(Instant, bool),
     Ready(Arc<Loaded>),
     Failed(String),
 }
 
 enum Msg {
-    Preparing(u64),
+    Preparing(u64, bool),
     Loaded(u64, Result<Arc<Loaded>, String>),
     Heard(u64, Stems, Result<Track, String>),
     Arranged(Result<Vec<Placed>, String>),
     Saved(Result<String, String>),
+    Copied(Result<PathBuf, String>),
 }
 
 /// A piece of a song placed by an automatic mix.
@@ -148,6 +150,14 @@ pub struct Auto {
     pub vocals: bool,
 }
 
+/// Saving the project under another name.
+pub struct SaveAs {
+    pub name: String,
+    pub folder: PathBuf,
+    pub copying: bool,
+    pub problem: Option<String>,
+}
+
 pub struct Desk {
     pub file: PathBuf,
     pub project: Project,
@@ -203,6 +213,9 @@ pub struct Desk {
     message_since: Option<(String, Instant)>,
     /// Go back to the start screen.
     pub leave: bool,
+    pub save_as: Option<SaveAs>,
+    /// Another project to open in place of this one.
+    pub open_next: Option<PathBuf>,
 }
 
 impl Desk {
@@ -213,7 +226,8 @@ impl Desk {
         let (to_desk, repaint) = (tx.clone(), ctx.clone());
         std::thread::Builder::new().name("loader".into()).spawn(move || {
             for (id, file, origin) in queue {
-                if to_desk.send(Msg::Preparing(id)).is_err() {
+                let split = Split::find(&file).or_else(|| Split::find(&origin)).is_some();
+                if to_desk.send(Msg::Preparing(id, split)).is_err() {
                     break; // the project was closed
                 }
                 repaint.request_repaint();
@@ -263,6 +277,8 @@ impl Desk {
             message: None,
             message_since: None,
             leave: false,
+            save_as: None,
+            open_next: None,
         };
         let media: Vec<(u64, PathBuf, PathBuf)> = desk.project.edit.media.iter().map(|m| (m.id, desk.dir().join(&m.file), m.origin.clone())).collect();
         for (id, file, origin) in media {
@@ -317,6 +333,13 @@ impl Desk {
 
     pub fn import(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         for path in paths {
+            // Any file of a song that's already split brings in all of it.
+            let split = Split::find(&path);
+            if split.is_none() && path.is_dir() {
+                self.complain(format!("{} isn't a folder of a song split by rusty-mixer", path.display()));
+                continue;
+            }
+            let path = split.as_ref().map_or(path, Split::original);
             let music = path.extension().and_then(|e| e.to_str()).is_some_and(|e| crate::MUSIC_FILES.contains(&e.to_lowercase().as_str()));
             if !music {
                 self.complain(format!("{} isn't a music file this can read", path.display()));
@@ -326,8 +349,17 @@ impl Desk {
                 self.message = Some((format!("{} is already in the project", m.name), false));
                 continue;
             }
+            // One from this project's own folder stays where it is.
+            let own = split.as_ref().and_then(|s| {
+                let inside = s.dir.canonicalize().ok()?.strip_prefix(self.dir().canonicalize().ok()?).ok()?.to_path_buf();
+                inside.starts_with("Media").then(|| inside.join(path.file_name().unwrap_or_default()))
+            });
+            if let Some(m) = self.project.edit.media.iter().find(|m| own.as_ref().is_some_and(|own| own.parent() == m.file.parent())) {
+                self.message = Some((format!("{} is already in the project. Its pieces and No vocals are under it in the list", m.name), false));
+                continue;
+            }
             let taken: Vec<&Path> = self.project.edit.media.iter().map(|m| m.file.as_path()).collect();
-            let file = project::place_for(&self.dir(), &path, &taken);
+            let file = own.unwrap_or_else(|| project::place_for(&self.dir(), &path, &taken));
             let id = self.new_id();
             let color = self.project.edit.media.iter().map(|m| m.color + 1).max().unwrap_or(0);
             let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -344,6 +376,17 @@ impl Desk {
         }
         if let Some(paths) = dialog.pick_files() {
             self.import(paths);
+        }
+    }
+
+    pub fn pick_split_song(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("Choose the folder with a song's pieces");
+        let start = root().join("pieces");
+        if start.is_dir() {
+            dialog = dialog.set_directory(start);
+        }
+        if let Some(folder) = dialog.pick_folder() {
+            self.import([folder]);
         }
     }
 
@@ -380,30 +423,32 @@ impl Desk {
         (self.seconds(self.playhead) * RATE as f64).round() as usize
     }
 
-    /// How a song's beats line up with a mix at this tempo.
-    fn step_at(&self, media: u64, tempo: f64) -> Step {
-        let bpm = self.media(media).and_then(|m| m.bpm);
-        bpm.map_or(Step { song: 1, mix: 1 }, |bpm| Step::of(bpm, tempo))
+    /// How a clip's beats line up with a mix at this tempo.
+    fn step_at(&self, clip: &Clip, tempo: f64) -> Step {
+        match self.media(clip.media).and_then(|m| m.bpm) {
+            Some(bpm) if clip.matched => Step::matched(bpm, tempo),
+            Some(bpm) => Step::own(bpm, tempo),
+            None => Step { song: 1, mix: 1.0 },
+        }
     }
 
-    pub fn step(&self, media: u64) -> Step {
-        self.step_at(media, self.tempo())
+    pub fn step(&self, clip: &Clip) -> Step {
+        self.step_at(clip, self.tempo())
     }
 
-    pub fn end_of(&self, clip: &Clip) -> usize {
-        clip.end(self.step(clip.media))
+    pub fn end_of(&self, clip: &Clip) -> f64 {
+        clip.end(self.step(clip))
     }
 
-    pub fn end(&self) -> usize {
-        self.project.edit.clips.iter().map(|c| self.end_of(c)).max().unwrap_or(0)
+    pub fn end(&self) -> f64 {
+        self.project.edit.clips.iter().map(|c| self.end_of(c)).fold(0.0, f64::max)
     }
 
     pub fn set_tempo(&mut self, tempo: f64) {
         let old = self.tempo();
-        let steps: HashMap<u64, (Step, Step)> = self.project.edit.media.iter().map(|m| (m.id, (self.step_at(m.id, old), self.step_at(m.id, tempo)))).collect();
-        let both = |c: &Clip| steps.get(&c.media).copied().unwrap_or((Step { song: 1, mix: 1 }, Step { song: 1, mix: 1 }));
+        let steps: HashMap<u64, (Step, Step)> = self.project.edit.clips.iter().map(|c| (c.id, (self.step_at(c, old), self.step_at(c, tempo)))).collect();
         if steps.values().any(|(a, b)| a != b) {
-            edit::refit(&mut self.project.edit.clips, |c| both(c).0, |c| both(c).1);
+            edit::refit(&mut self.project.edit.clips, |c| steps[&c.id].0, |c| steps[&c.id].1);
             // Clips changed length, so the marks are no longer over the same sound.
             if !self.project.edit.marks.is_empty() {
                 self.project.edit.marks.clear();
@@ -433,29 +478,35 @@ impl Desk {
     pub fn clip_of(&self, source: Source) -> Option<Clip> {
         let song = &self.loaded(source.media)?.song;
         let lines = &self.loaded(source.media)?.lines;
-        let tempo = self.project.edit.tempo.unwrap_or(song.bpm.round());
-        let per_bar = grid::beats_per_bar(song.bpm, tempo);
         let stems = std::array::from_fn(|i| source.stems[i] && song.has(Part::ALL[i].stem()));
         let (first, beats) = match self.media(source.media)?.mark {
             Some((from, to)) if !self.snap_bars => {
                 let all: Vec<usize> = (0..song.beats.beats.len() - 1).collect();
-                piece::fit(song, &all, from, to, Step::of(song.bpm, tempo).song)?
+                piece::fit(song, &all, from, to, 1)?
             }
-            Some((from, to)) => piece::fit(song, lines, from, to, per_bar)?,
-            None => piece::fit(song, lines, 0.0, song.beats.duration, per_bar)?,
+            Some((from, to)) => piece::fit(song, lines, from, to, 4)?,
+            None => piece::fit(song, lines, 0.0, song.beats.duration, 4)?,
         };
-        let clip = Clip { id: 0, media: source.media, first, beats, stems, at: 0, track: 0, volume: 0.0, fade_in: 0.0, fade_out: 0.0 };
+        let clip = Clip { id: 0, media: source.media, first, beats, stems, matched: false, at: 0.0, track: 0, volume: 0.0, fade_in: 0.0, fade_out: 0.0 };
         stems.contains(&true).then_some(clip)
     }
 
-    /// How much faster this song plays in the mix than by itself.
-    pub fn speed(&self, media: u64) -> f64 {
-        self.media(media).and_then(|m| m.bpm).map_or(1.0, |bpm| grid::speed(bpm, self.tempo()))
+    /// How much faster this clip plays than the song does by itself.
+    pub fn speed(&self, clip: &Clip) -> f64 {
+        self.media(clip.media).filter(|_| clip.matched).and_then(|m| m.bpm).map_or(1.0, |bpm| grid::speed(bpm, self.tempo()))
+    }
+
+    /// Bends clips to the mix's speed and key, or lets them play as recorded.
+    pub fn set_matched(&mut self, ids: &[u64], on: bool) {
+        let old: HashMap<u64, Step> = self.project.edit.clips.iter().map(|c| (c.id, self.step(c))).collect();
+        self.project.edit.clips.iter_mut().filter(|c| ids.contains(&c.id)).for_each(|c| c.matched = on);
+        let new: HashMap<u64, Step> = self.project.edit.clips.iter().map(|c| (c.id, self.step(c))).collect();
+        edit::refit(&mut self.project.edit.clips, |c| old[&c.id], |c| new[&c.id]);
     }
 
     /// Has the project keep to this song's tempo and key, so it plays as it is.
     pub fn follow_song(&mut self, media: u64) {
-        let Some((tempo, key)) = self.loaded(media).map(|l| (l.song.bpm.round(), l.song.key)) else { return };
+        let Some((tempo, key)) = self.loaded(media).map(|l| (l.song.bpm, l.song.key)) else { return };
         self.set_tempo(tempo);
         self.project.edit.tempo_chosen = false;
         self.project.edit.key = Some(key);
@@ -463,32 +514,32 @@ impl Desk {
 
     /// The clips a source would make at the start of the mix, without the
     /// parts of the song to leave out, and how long they are together.
-    pub fn clips_of(&self, source: Source) -> (Vec<Clip>, usize) {
-        let (Some(clip), Some(l), Some(media)) = (self.clip_of(source), self.loaded(source.media), self.media(source.media)) else { return (Vec::new(), 0) };
-        let step = Step::of(l.song.bpm, self.project.edit.tempo.unwrap_or(l.song.bpm.round()));
-        let len = clip.len(step);
+    pub fn clips_of(&self, source: Source) -> (Vec<Clip>, f64) {
+        let (Some(clip), Some(l), Some(media)) = (self.clip_of(source), self.loaded(source.media), self.media(source.media)) else { return (Vec::new(), 0.0) };
+        let step = Step::own(l.song.bpm, self.project.edit.tempo.unwrap_or(l.song.bpm));
         let mut marks = Vec::new();
         for (from, to) in &media.cuts {
-            let into = |t: f64| self.snap((l.beat_at(t) - clip.first as f64) / step.song as f64 * step.mix as f64).min(len as f64) as usize;
+            // To the song's own bars or beats.
+            let into = |t: f64| self.snap(l.beat_at(t) - clip.first as f64).min(clip.beats as f64) * step.mix;
             edit::mark(&mut marks, Mark { from: into(*from), to: into(*to), track: None });
         }
         let mut clips = vec![clip];
         // They're numbered when they're added.
-        edit::cut_out(&mut clips, &marks, true, |_| step, &mut 0);
-        let len = clips.iter().map(|c| c.end(step)).max().unwrap_or(0);
+        edit::cut_out(&mut clips, &marks, true, false, |_| step, &mut 0);
+        let len = clips.iter().map(|c| c.end(step)).fold(0.0, f64::max);
         (clips, len)
     }
 
     /// The first song placed sets the project's tempo and key, unless they've
     /// been set. After that they only change if asked to.
     fn settle_sound(&mut self, media: u64) {
-        let Some(song) = self.loaded(media).map(|l| (l.song.bpm.round(), l.song.key)) else { return };
+        let Some(song) = self.loaded(media).map(|l| (l.song.bpm, l.song.key)) else { return };
         self.project.edit.tempo.get_or_insert(song.0);
         self.project.edit.key.get_or_insert(song.1);
     }
 
     /// Puts a source on a track, over whatever is there.
-    pub fn place(&mut self, source: Source, at: usize, track: usize) {
+    pub fn place(&mut self, source: Source, at: f64, track: usize) {
         let clips = self.clips_of(source).0;
         if clips.is_empty() {
             self.complain(if source.stems.contains(&true) { "Mark at least one bar of the song to use" } else { "Switch on at least one piece of the song" });
@@ -497,15 +548,15 @@ impl Desk {
         self.settle_sound(source.media);
         self.add_tracks(track + 1);
         self.add_clips(clips.into_iter().map(|c| Clip { at: at + c.at, track, ..c }).collect());
-        if let Some(speed) = describe_speed(self.speed(source.media)) {
-            self.say(format!("This song plays {speed}, to match the project's {:.0} BPM", self.tempo()));
+        if edit::clashes(&self.project.edit.clips, |c| self.step(c)) {
+            self.say("These songs overlap, each at its own speed. To line up their beats, select the clips and switch on Match the mix");
         }
     }
 
     /// Puts a source at this beat on the first track with room for it.
-    pub fn place_free(&mut self, source: Source, at: usize) {
+    pub fn place_free(&mut self, source: Source, at: f64) {
         let end = at + self.clips_of(source).1;
-        let free = |t: usize| !self.project.edit.clips.iter().any(|c| c.track == t && c.at < end && self.end_of(c) > at);
+        let free = |t: usize| !self.project.edit.clips.iter().any(|c| c.track == t && c.at < end - 1e-4 && self.end_of(c) > at + 1e-4);
         let track = (0..).find(|t| free(*t)).unwrap_or(0);
         self.place(source, at, track);
     }
@@ -528,14 +579,19 @@ impl Desk {
     }
 
     fn steps(&self) -> impl Fn(&Clip) -> Step + use<> {
-        let steps: HashMap<u64, Step> = self.project.edit.media.iter().map(|m| (m.id, self.step(m.id))).collect();
-        move |c| steps.get(&c.media).copied().unwrap_or(Step { song: 1, mix: 1 })
+        let bpms: HashMap<u64, Option<f64>> = self.project.edit.media.iter().map(|m| (m.id, m.bpm)).collect();
+        let tempo = self.tempo();
+        move |c| match bpms.get(&c.media).copied().flatten() {
+            Some(bpm) if c.matched => Step::matched(bpm, tempo),
+            Some(bpm) => Step::own(bpm, tempo),
+            None => Step { song: 1, mix: 1.0 },
+        }
     }
 
     /// The mark between two places, at least one bar or beat long.
     pub fn mark_between(&self, a: f64, b: f64, track: Option<usize>) -> Mark {
-        let (from, to) = (a.min(b).round() as usize, a.max(b).round() as usize);
-        let least = if self.snap_bars { 4 } else { 1 };
+        let (from, to) = (a.min(b), a.max(b));
+        let least = if self.snap_bars { 4.0 } else { 1.0 };
         Mark { from, to: to.max(from + least), track }
     }
 
@@ -630,7 +686,7 @@ impl Desk {
     fn cut_out(&mut self, close: bool) {
         let marks = std::mem::take(&mut self.project.edit.marks);
         let step = self.steps();
-        edit::cut_out(&mut self.project.edit.clips, &marks, close, step, &mut self.project.next_id);
+        edit::cut_out(&mut self.project.edit.clips, &marks, close, self.snap_bars, step, &mut self.project.next_id);
         if close {
             edit::shift_markers(&mut self.project.edit.markers, &marks);
         }
@@ -659,7 +715,7 @@ impl Desk {
     pub fn split(&mut self, id: u64, at: f64) -> bool {
         let Some(i) = self.project.edit.clips.iter().position(|c| c.id == id) else { return false };
         let clip = &self.project.edit.clips[i];
-        let Some((a, b)) = clip.split(at, self.step(clip.media), self.project.next_id) else { return false };
+        let Some((a, b)) = clip.split(at, self.step(clip), self.project.next_id) else { return false };
         self.project.next_id += 1;
         self.project.edit.clips[i] = a;
         self.project.edit.clips.push(b);
@@ -708,28 +764,28 @@ impl Desk {
                 self.run(Command::Delete);
             }
             Command::Paste => {
-                let first = self.clipboard.iter().map(|c| c.at).min().unwrap_or(0);
-                let at = self.snap(self.playhead) as usize;
+                let first = self.clipboard.iter().map(|c| c.at).fold(f64::MAX, f64::min);
+                let at = self.snap(self.playhead);
                 let known = |c: &&Clip| self.media(c.media).is_some();
                 let clips: Vec<Clip> = self.clipboard.iter().filter(known).map(|c| Clip { at: c.at - first + at, ..c.clone() }).collect();
                 self.add_tracks(clips.iter().map(|c| c.track + 1).max().unwrap_or(0));
                 self.add_clips(clips);
             }
             Command::Duplicate => {
-                let from = chosen.iter().map(|c| c.at).min().unwrap_or(0);
-                let to = chosen.iter().map(|c| self.end_of(c)).max().unwrap_or(0);
+                let from = chosen.iter().map(|c| c.at).fold(f64::MAX, f64::min);
+                let to = chosen.iter().map(|c| self.end_of(c)).fold(0.0, f64::max);
                 // Straight after if there's room, or else at the end.
                 let same = || self.project.edit.clips.iter().filter(|c| chosen.iter().any(|d| d.track == c.track));
-                let taken = same().any(|c| c.at < to + to - from && self.end_of(c) > to);
-                let at = if taken { same().map(|c| self.end_of(c)).max().unwrap_or(to) } else { to };
+                let taken = same().any(|c| c.at < to + to - from - 1e-4 && self.end_of(c) > to + 1e-4);
+                let at = if taken { same().map(|c| self.end_of(c)).fold(to, f64::max) } else { to };
                 self.add_clips(chosen.iter().map(|c| Clip { at: c.at - from + at, ..c.clone() }).collect());
             }
             Command::Delete | Command::CloseGap => {
                 self.project.edit.clips.retain(|c| !self.selected.contains(&c.id));
                 if command == Command::CloseGap {
-                    let gaps: Vec<(usize, usize, usize)> = chosen.iter().map(|c| (c.track, c.at, self.end_of(c) - c.at)).collect();
+                    let gaps: Vec<(usize, f64, f64)> = chosen.iter().map(|c| (c.track, c.at, self.end_of(c) - c.at)).collect();
                     for c in &mut self.project.edit.clips {
-                        c.at -= gaps.iter().filter(|(track, at, _)| *track == c.track && *at < c.at).map(|(_, _, len)| len).sum::<usize>();
+                        c.at -= gaps.iter().filter(|(track, at, _)| *track == c.track && *at < c.at).map(|(_, _, len)| len).sum::<f64>();
                     }
                 }
                 self.selected.clear();
@@ -747,7 +803,7 @@ impl Desk {
             Command::Split => {
                 // The selected clips at the playhead, or every clip there.
                 let at = self.playhead;
-                let under = |c: &&Clip| (c.at as f64) < at && at < self.end_of(c) as f64;
+                let under = |c: &&Clip| c.at < at && at < self.end_of(c);
                 let mut ids: Vec<u64> = chosen.iter().filter(under).map(|c| c.id).collect();
                 if ids.is_empty() {
                     ids = self.project.edit.clips.iter().filter(under).map(|c| c.id).collect();
@@ -780,10 +836,38 @@ impl Desk {
         self.save();
     }
 
-    fn save(&mut self) {
-        if let Err(e) = self.project.save(&self.file) {
+    fn save(&mut self) -> bool {
+        let saved = self.project.save(&self.file);
+        if let Err(e) = &saved {
             self.complain(format!("{e:#}"));
         }
+        saved.is_ok()
+    }
+
+    /// Everything's saved as it's changed, but it's good to be sure.
+    pub fn save_now(&mut self) {
+        if self.save() {
+            self.say(format!("Saved {}. Changes are also saved as you make them", self.name()));
+        }
+    }
+
+    pub fn ask_save_as(&mut self) {
+        if self.songs.values().any(|s| matches!(s, State::Waiting | State::Preparing(..))) {
+            return self.say("Wait until the songs have finished loading, then save a copy");
+        }
+        let folder = self.dir().parent().map_or(self.dir(), Path::to_path_buf);
+        let name = (2..).map(|n| format!("{} {n}", self.name())).find(|name| !folder.join(name).exists()).unwrap_or_default();
+        self.save_as = Some(SaveAs { name, folder, copying: false, problem: None });
+    }
+
+    /// Copies the project in the background, then opens the copy.
+    pub fn start_save_as(&mut self) {
+        let dir = self.dir();
+        let Some(to) = &mut self.save_as else { return };
+        (to.copying, to.problem) = (true, None);
+        let (folder, name) = (to.folder.clone(), to.name.clone());
+        let (edit, next_id) = (self.project.edit.clone(), self.project.next_id);
+        self.in_background(move || Msg::Copied(project::save_as(edit, next_id, &dir, &folder, &name).map_err(|e| format!("{e:#}"))));
     }
 
     /// Before closing: a change still being typed counts too.
@@ -814,8 +898,13 @@ impl Desk {
                 None => Part::ALL.into_iter().zip(c.stems).filter(|(_, on)| *on).map(|(p, _)| Sound::Stem(p)).collect(),
             };
             let shift = match (loaded, edit.key) {
-                (Some(l), Some(key)) if edit.match_keys => l.song.key.shift_to(&key),
+                // At its own speed, a song is left just as it was recorded.
+                (Some(l), Some(key)) if c.matched && edit.match_keys => l.song.key.shift_to(&key),
                 _ => 0.0,
+            };
+            let tempo = match loaded {
+                Some(l) if !c.matched => l.song.bpm,
+                _ => self.tempo(),
             };
             for sound in sounds {
                 spans.push(Span {
@@ -824,7 +913,8 @@ impl Desk {
                     first: c.first,
                     beats: c.beats,
                     at: c.at,
-                    len: c.len(self.step(c.media)),
+                    len: c.len(self.step(c)),
+                    tempo,
                     volume: c.volume + track.volume,
                     fade_in: c.fade_in,
                     fade_out: c.fade_out,
@@ -874,7 +964,7 @@ impl Desk {
     }
 
     fn play(&mut self) {
-        if self.playhead + 0.1 >= self.end() as f64 {
+        if self.playhead + 0.1 >= self.end() {
             self.playhead = 0.0;
         }
         if let Err(e) = self.player.play_mix(self.frame()) {
@@ -1049,7 +1139,7 @@ impl Desk {
 
     /// Lays out an automatic mix with a track for each piece of each song.
     fn lay_out(&mut self, placed: Vec<Placed>) {
-        let start = self.end().next_multiple_of(4);
+        let start = (self.end() / 4.0).ceil() * 4.0;
         let mut lanes: Vec<(u64, Part)> = Vec::new();
         for p in &placed {
             if !lanes.contains(&(p.media, p.part)) {
@@ -1075,7 +1165,8 @@ impl Desk {
                 first: p.first,
                 beats: p.beats,
                 stems: Part::ALL.map(|part| part == p.part),
-                at: start + p.at,
+                matched: true,
+                at: start + p.at as f64,
                 track: base + lanes.iter().position(|l| *l == (p.media, p.part)).unwrap_or(0),
                 volume: p.volume,
                 fade_in: 0.0,
@@ -1084,7 +1175,7 @@ impl Desk {
             .collect();
         self.add_clips(clips);
         self.selected.clear();
-        self.move_playhead(start as f64);
+        self.move_playhead(start);
         self.say("Done. Every part is a clip you can move, cut or remove");
     }
 
@@ -1093,8 +1184,8 @@ impl Desk {
     fn take_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Preparing(id) => {
-                    self.songs.insert(id, State::Preparing(Instant::now()));
+                Msg::Preparing(id, split) => {
+                    self.songs.insert(id, State::Preparing(Instant::now(), split));
                 }
                 Msg::Loaded(id, Ok(loaded)) => {
                     let bpm = Some(loaded.song.bpm);
@@ -1129,6 +1220,15 @@ impl Desk {
                         Err(why) => self.complain(why),
                     }
                 }
+                Msg::Copied(Ok(file)) => {
+                    self.save_as = None;
+                    self.open_next = Some(file);
+                }
+                Msg::Copied(Err(why)) => {
+                    if let Some(to) = &mut self.save_as {
+                        (to.copying, to.problem) = (false, Some(why));
+                    }
+                }
                 Msg::Saved(result) => {
                     self.saving = false;
                     match result {
@@ -1141,7 +1241,7 @@ impl Desk {
     }
 
     fn keys(&mut self) {
-        if self.ctx.text_edit_focused() || self.drag.is_some() || self.marking.is_some() || self.auto.is_some() {
+        if self.ctx.text_edit_focused() || self.drag.is_some() || self.marking.is_some() || self.auto.is_some() || self.save_as.is_some() {
             return;
         }
         let ctx = self.ctx.clone();
@@ -1170,6 +1270,12 @@ impl Desk {
             if pressed(modifiers, key) {
                 self.run(command);
             }
+        }
+        if pressed(ctrl | shift, Key::S) {
+            self.ask_save_as();
+        }
+        if pressed(ctrl, Key::S) {
+            self.save_now();
         }
         // The system's own clipboard keys arrive as events.
         let events = ctx.input(|i| i.events.clone());
@@ -1208,7 +1314,7 @@ impl Desk {
             self.scroll.x = 0.0;
         }
         if pressed(none, Key::End) {
-            self.move_playhead(self.end() as f64);
+            self.move_playhead(self.end());
         }
         let grid = if self.snap_bars { 4.0 } else { 1.0 };
         if pressed(none, Key::ArrowLeft) {
@@ -1262,7 +1368,7 @@ impl Desk {
         self.panels(ui);
         self.commit();
         self.update_sound();
-        let busy = self.songs.values().any(|s| matches!(s, State::Preparing(_))) || self.engine.missing > 0 || self.saving || self.arranging;
+        let busy = self.songs.values().any(|s| matches!(s, State::Preparing(..))) || self.engine.missing > 0 || self.saving || self.arranging || self.save_as.as_ref().is_some_and(|s| s.copying);
         if self.player.position().is_some() {
             self.ctx.request_repaint_after(Duration::from_millis(16));
         } else if busy || self.meter > 0.001 {

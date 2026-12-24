@@ -45,8 +45,10 @@ pub struct Span {
     pub first: usize,
     pub beats: usize,
     /// In beats of the mix.
-    pub at: usize,
-    pub len: usize,
+    pub at: f64,
+    pub len: f64,
+    /// The tempo it's bent to: the mix's, or its own.
+    pub tempo: f64,
     /// In dB, and fades in beats of the mix.
     pub volume: f32,
     pub fade_in: f32,
@@ -58,16 +60,17 @@ pub struct Span {
 /// Joins spans that carry straight on from one another, as when a clip was cut
 /// but not moved: the edges would be heard otherwise.
 pub fn join(mut spans: Vec<Span>) -> Vec<Span> {
-    spans.sort_by_key(|s| s.at);
+    spans.sort_by(|a, b| a.at.total_cmp(&b.at));
     let mut out: Vec<Span> = Vec::new();
     for s in spans {
         let before = out.iter_mut().find(|b| {
             b.media == s.media
                 && b.sound == s.sound
-                && b.at + b.len == s.at
+                && (b.at + b.len - s.at).abs() < 1e-4
                 && b.first + b.beats == s.first
                 && b.volume == s.volume
                 && b.shift == s.shift
+                && b.tempo == s.tempo
                 && b.fade_out == 0.0
                 && s.fade_in == 0.0
         });
@@ -182,7 +185,7 @@ impl Engine {
                 continue;
             };
             let shift = if s.sound == Sound::Stem(Part::Drums) { 0.0 } else { s.shift };
-            let key = Key { media: s.media, sound: s.sound, tempo: tempo.to_bits(), shift: shift.to_bits() };
+            let key = Key { media: s.media, sound: s.sound, tempo: s.tempo.to_bits(), shift: shift.to_bits() };
             let covers = |first: usize, beats: usize| first <= s.first && first + beats >= s.first + s.beats;
             let Some(r) = self.ready.get(&key).and_then(|all| all.iter().find(|r| covers(r.first, r.beats))) else {
                 missing += 1;
@@ -197,8 +200,8 @@ impl Engine {
                 continue;
             };
             used.push(Arc::as_ptr(&r.sound));
-            let song_beat = 4.0 * beat / grid::beats_per_bar(loaded.song.bpm, tempo) as f64;
-            let at = frames(s.at as f64);
+            let song_beat = 240.0 / s.tempo * RATE as f64 / grid::beats_per_bar(loaded.song.bpm, s.tempo) as f64;
+            let at = frames(s.at);
             let level = match s.sound {
                 Sound::Stem(part) => live::level(&loaded.song, part),
                 Sound::Backing => live::backing_level(&loaded.song),
@@ -207,7 +210,7 @@ impl Engine {
                 sound: r.sound.clone(),
                 from: PAD + ((s.first - r.first) as f64 * song_beat).round() as usize,
                 at,
-                frames: frames((s.at + s.len) as f64) - at,
+                frames: frames(s.at + s.len) - at,
                 gain: 10f64.powf(level / 20.0) as f32,
                 fade_in: frames(s.fade_in.into()),
                 fade_out: frames(s.fade_out.into()),
@@ -244,7 +247,7 @@ mod tests {
 
     #[test]
     fn unmoved_cuts_are_joined() {
-        let span = |first, at, len| Span { media: 1, sound: Sound::Stem(Part::Bass), first, beats: len, at, len, volume: 0.0, fade_in: 0.0, fade_out: 0.0, shift: 0.0 };
+        let span = |first, at: usize, len: usize| Span { media: 1, sound: Sound::Stem(Part::Bass), first, beats: len, at: at as f64, len: len as f64, tempo: 100.0, volume: 0.0, fade_in: 0.0, fade_out: 0.0, shift: 0.0 };
         assert_eq!(join(vec![span(14, 4, 6), span(10, 0, 4)]), [span(10, 0, 10)]);
         // Moved, from elsewhere in the song, or a different volume.
         assert_eq!(join(vec![span(10, 0, 4), span(14, 5, 6)]).len(), 2);

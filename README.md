@@ -85,12 +85,15 @@ cargo run --bin rusty-mixer-gui
 
 **Projects.** Create one, or open one you've worked on. Each is a folder, in
 `projects` unless you choose elsewhere, and changes are saved as you make them.
+**File > Save as** makes a separate copy, songs and all, and carries on in that.
 
 **Media.** Import songs with the button, or drop them on the window. Each is
 copied into the project and split, and its drums, bass, other and vocals are
 saved beside it in the project's `Media` folder: about 550 MB for a five-minute
-song. There's also a `no vocals` copy of the whole song, for use elsewhere.
-Right-click a song and choose **Show its files** to see them.
+song. There's also a `no vocals` copy of the whole song, listed first under it as
+**No vocals**. A song is split only once. To use one that's been split already,
+here or with the `pieces` command, drop its folder on the window, or any file in
+it, and its pieces are copied instead. Right-click a song and choose **Show its files** to see them.
 
 **Source.** Click a song, or one of its pieces, to see it here. Click the
 waveform to listen from there, or drag across it to mark the stretch to use.
@@ -119,11 +122,15 @@ find a place again. Markers change nothing you hear. Click one to go there, drag
 it to move it, double-click to name it, and right-click to delete it. Clips you
 drag snap to them, to the nearest beat.
 
+Songs play at their own speed and in their own key. To play them on top of each
+other, select the clips and switch on **Match the mix**, which bends them to the
+same beat and key. Leave it off for songs that play one after another. The
+panel says how much faster or slower a matched clip plays; you can also match
+the mix to that song instead.
+
 Everything keeps to whole bars; switch **Snap to bars** off to work in beats.
-The first song placed sets the project's tempo and key, and the rest are matched
-to it, so they can play faster or slower than recorded. Select a clip to see how
-much, and to match the project to that song instead. With nothing selected, you
-can change the tempo at the right.
+The first song placed sets the tempo and key of the mix. With nothing selected,
+you can change the tempo at the right.
 
 **Auto mix** puts a mashup or a blend on the timeline as clips you can change.
 **Export** saves the mix as MP3 or WAV, or each track as a WAV.
@@ -138,6 +145,7 @@ can change the tempo at the right.
 | I, O | Start and end a part to cut out |
 | Enter, Shift+Enter | Cut out what's marked, or leave silence |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
+| Ctrl+S, Ctrl+Shift+S | Save, save as |
 | Ctrl+X, Ctrl+C, Ctrl+V, Ctrl+D | Cut, copy, paste, duplicate |
 | Delete, Shift+Delete | Delete, delete and close the gap |
 | Alt while dragging | Leave a copy behind |

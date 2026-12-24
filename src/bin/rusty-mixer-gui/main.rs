@@ -153,6 +153,18 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let Some(desk) = &mut self.desk else { return self.start(ui) };
         desk.ui(ui);
+        if let Some(file) = desk.open_next.take() {
+            desk.close();
+            let ctx = ui.ctx().clone();
+            self.open(&file, &ctx);
+            if let Some(desk) = &mut self.desk {
+                match self.problem.take() {
+                    Some(why) => desk.complain(why),
+                    None => desk.say(format!("Saved as {}. You're now working in it", desk.name())),
+                }
+            }
+            return;
+        }
         if desk.leave {
             desk.close();
             self.desk = None;

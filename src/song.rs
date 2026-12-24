@@ -18,6 +18,9 @@ use crate::{audio, grid, key::Key, mix::{limit, rms_db}};
 /// What a song is split into, as the files are named.
 pub const STEMS: [&str; 4] = ["drums", "bass", "other", "vocals"];
 
+/// What the voice-free copy saved with them is called.
+pub const NO_VOCALS: &str = "no vocals";
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Beats {
     pub duration: f64,
@@ -173,7 +176,7 @@ impl Song {
     /// Save the whole song without its voice as "<name> - no vocals.wav",
     /// unless it's already there.
     pub fn write_instrumental(&self, original: &Path, dir: &Path, name: &str) -> Result<()> {
-        let file = piece_file(dir, name, "no vocals");
+        let file = piece_file(dir, name, NO_VOCALS);
         if !self.whole() || file.exists() {
             return Ok(());
         }
