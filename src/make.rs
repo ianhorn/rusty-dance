@@ -8,7 +8,8 @@ use crate::{
     blend::{self, Texture},
     grid,
     mix::{self, Ending, Settings},
-    piece, plan,
+    piece::{self, Wanted},
+    plan,
     song::Song,
 };
 
@@ -72,17 +73,24 @@ pub fn describe(songs: &[Song], bpm: f64, shifts: &[f64]) -> Vec<String> {
     lines
 }
 
+/// Mixes that choose what plays by themselves need every part of a song.
+pub fn need_whole(songs: &[Song]) -> Result<()> {
+    if let Some(s) = songs.iter().find(|s| !s.whole()) {
+        bail!("{} is a single piece; this mix needs whole songs. Use it in a piecemeal mix", s.name);
+    }
+    Ok(())
+}
+
 fn settings(bpm: f64, shifts: Vec<f64>) -> Settings {
     Settings { bpm, shifts, ending: Ending::Fade, accents: vec![] }
 }
 
-/// Chosen stretches of songs, one after another. `wanted` lists (song, from,
-/// to) in playing order, in seconds; `None` is the song's start or end.
-pub fn piece(songs: &[Song], wanted: &[(usize, Option<f64>, Option<f64>)], sound: &Sound) -> Result<Made> {
+/// Chosen stretches of songs, one after another or together, in playing order.
+pub fn piece(songs: &[Song], wanted: &[Wanted], sound: &Sound) -> Result<Made> {
     if wanted.is_empty() {
         bail!("add a part to play");
     }
-    if wanted.iter().any(|(song, _, _)| *song >= songs.len()) {
+    if wanted.iter().any(|w| w.song >= songs.len()) {
         bail!("a part names a song that isn't loaded");
     }
     let (bpm, shifts) = tempo(songs, sound)?;
@@ -90,9 +98,14 @@ pub fn piece(songs: &[Song], wanted: &[(usize, Option<f64>, Option<f64>)], sound
     let (pieces, clips) = piece::plan(songs, wanted, bpm)?;
     for p in &pieces {
         lines.push(format!(
-            "  {} {} from {} to {} ({} bars)",
+            "  {} {}{} from {} to {} ({} bars)",
             clock(p.at_bar as f64 * 240.0 / bpm),
             songs[p.song].name,
+            if p.parts.len() == piece::MUSIC.len() || !songs[p.song].whole() {
+                String::new()
+            } else {
+                format!(" [{}]", p.parts.iter().map(|p| p.stem()).collect::<Vec<_>>().join(", "))
+            },
             clock(p.from),
             clock(p.to),
             p.bars
@@ -107,6 +120,7 @@ pub fn mashup(songs: &[Song], rounds: usize, vocals: bool, sound: &Sound) -> Res
     if songs.len() < 2 {
         bail!("a mashup needs two songs or more");
     }
+    need_whole(songs)?;
     let (bpm, shifts) = tempo(songs, sound)?;
     let mut lines = describe(songs, bpm, &shifts);
     let clips = plan::automatic(songs, rounds.max(1), bpm, vocals)?;
@@ -126,6 +140,7 @@ pub fn mashup(songs: &[Song], rounds: usize, vocals: bool, sound: &Sound) -> Res
 
 /// Two whole songs woven together, the longer one first.
 pub fn blend(songs: [Song; 2], vocals: bool, sound: &Sound) -> Result<Made> {
+    need_whole(&songs)?;
     let (bpm, shifts) = tempo(&songs, sound)?;
     let mut lines = describe(&songs, bpm, &shifts);
     let mut both: Vec<(Song, f64)> = songs.into_iter().zip(shifts).collect();

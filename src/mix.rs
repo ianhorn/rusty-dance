@@ -16,7 +16,7 @@ use crate::{
 const FADE: usize = 1100;
 
 /// Target loudness of each part, in dB.
-fn target_level(part: Part) -> f64 {
+pub(crate) fn target_level(part: Part) -> f64 {
     match part {
         Part::Drums => -17.0,
         Part::Bass => -19.0,

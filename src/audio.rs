@@ -1,6 +1,10 @@
 //! Reading songs and reading/writing WAV files.
 
-use std::{fs::File, path::Path};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::Path,
+};
 
 use anyhow::{Context, Result, bail};
 use symphonia::core::{
@@ -108,6 +112,49 @@ fn write_mp3(path: &Path, audio: &Audio) -> Result<()> {
     std::fs::write(path, out).with_context(|| format!("can't write {}", path.display()))
 }
 
+/// Our own chunk in a WAV file. Players skip chunks they don't know.
+const NOTE: &[u8; 4] = b"rmix";
+
+/// Copy a WAV file, with a note for this program tucked in after the sound.
+pub fn copy_with_note(from: &Path, to: &Path, note: &str) -> Result<()> {
+    let copy = || -> std::io::Result<()> {
+        fs::copy(from, to)?;
+        let mut file = OpenOptions::new().write(true).open(to)?;
+        let end = file.seek(SeekFrom::End(0))?;
+        let mut chunk = vec![0; (end % 2) as usize]; // chunks start on even bytes
+        chunk.extend(NOTE);
+        chunk.extend((note.len() as u32).to_le_bytes());
+        chunk.extend(note.as_bytes());
+        chunk.resize(chunk.len() + note.len() % 2, 0);
+        file.write_all(&chunk)?;
+        let size = u32::try_from(end + chunk.len() as u64 - 8).map_err(std::io::Error::other)?;
+        file.seek(SeekFrom::Start(4))?;
+        file.write_all(&size.to_le_bytes())
+    };
+    copy().with_context(|| format!("can't write {}", to.display()))
+}
+
+/// The note left by [`copy_with_note`], if this is a WAV file with one.
+pub fn read_note(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut head = [0; 12];
+    file.read_exact(&mut head).ok()?;
+    if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
+        return None;
+    }
+    loop {
+        let mut chunk = [0; 8];
+        file.read_exact(&mut chunk).ok()?;
+        let size = u32::from_le_bytes(chunk[4..].try_into().ok()?);
+        if &chunk[..4] == NOTE {
+            let mut note = Vec::new();
+            file.take(size.into()).read_to_end(&mut note).ok()?;
+            return String::from_utf8(note).ok();
+        }
+        file.seek_relative(i64::from(size) + i64::from(size % 2)).ok()?;
+    }
+}
+
 /// Read a 32-bit float stereo WAV, as written by analyze.py.
 pub fn read_stem(path: &Path) -> Result<Vec<f32>> {
     let reader = hound::WavReader::open(path)
@@ -117,4 +164,24 @@ pub fn read_stem(path: &Path) -> Result<Vec<f32>> {
         bail!("{} should be 44.1 kHz stereo", path.display());
     }
     Ok(reader.into_samples::<f32>().collect::<Result<_, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_survive_and_leave_the_sound_alone() {
+        let dir = std::env::temp_dir().join(format!("rusty-mixer-note-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (plain, noted) = (dir.join("plain.wav"), dir.join("noted.wav"));
+        let samples: Vec<f32> = (0..2000).map(|i| (i as f32 * 0.1).sin()).collect();
+        write_wav(&plain, &Audio { samples: samples.clone(), channels: 2, rate: RATE }).unwrap();
+        copy_with_note(&plain, &noted, "odd").unwrap();
+        assert_eq!(read_note(&noted).as_deref(), Some("odd"));
+        assert_eq!(read_note(&plain), None);
+        assert_eq!(read_stem(&noted).unwrap(), samples);
+        assert_eq!(decode(&noted).unwrap().samples, samples);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

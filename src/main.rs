@@ -10,7 +10,7 @@ use rusty_mixer::{
     audio::{self, Audio, RATE},
     make::{self, Made, clock},
     mix::{self, Ending, Settings},
-    piece::{self, parse_time},
+    piece::{self, Wanted, parse_time},
     routine,
     song::Song,
 };
@@ -35,9 +35,18 @@ enum Command {
         #[arg(long)]
         wav: bool,
     },
-    /// Join parts of songs that you choose, one after another
+    /// Save the drums, bass, other and vocals of songs as separate files
+    Pieces {
+        #[arg(required = true)]
+        songs: Vec<PathBuf>,
+        /// Folder to save them in; each song gets its own inside it
+        #[arg(short, long, default_value = "pieces")]
+        folder: PathBuf,
+    },
+    /// Join parts of songs that you choose, one after another or layered
     Piece {
-        /// Parts in playing order, like "song.mp3@0:30-1:15"
+        /// Parts in playing order, like "song.mp3@0:30-1:15". Put + in front to
+        /// play one at the same time as the part before it
         #[arg(required = true, value_parser = piece::parse_request)]
         parts: Vec<piece::Request>,
         /// Where to save it (.mp3 or .wav)
@@ -146,6 +155,13 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Pieces { songs, folder } => {
+            for path in &songs {
+                let song = Song::load(path, root())?;
+                println!("Saved {}", song.save_pieces(&folder, &song.name)?.display());
+            }
+            Ok(())
+        }
         Command::Piece { parts, output, sound } => {
             let mut paths: Vec<PathBuf> = Vec::new();
             for p in &parts {
@@ -155,7 +171,13 @@ fn main() -> Result<()> {
             }
             let (songs, sound) = load(&paths, &sound)?;
             let index = |p: &PathBuf| paths.iter().position(|q| q == p).unwrap_or(0);
-            let wanted: Vec<_> = parts.iter().map(|p| (index(&p.path), p.from, p.to)).collect();
+            let wanted: Vec<_> = parts.iter().map(|p| Wanted {
+                song: index(&p.path),
+                from: p.from,
+                to: p.to,
+                parts: piece::MUSIC.to_vec(),
+                together: p.together,
+            }).collect();
             show(make::piece(&songs, &wanted, &sound)?, &output)
         }
         Command::Mashup { songs, output, rounds, vocals, sound } => {
@@ -175,6 +197,7 @@ fn main() -> Result<()> {
                 bail!("level {level} routines can't be longer than {}", clock(limit));
             }
             let (songs, sound) = load(&songs, &sound)?;
+            make::need_whole(&songs)?;
             let (bpm, shifts) = make::tempo(&songs, &sound)?;
             let r = routine::plan(&songs, length, bpm)?;
             for line in make::describe(&songs, r.bpm, &shifts) {

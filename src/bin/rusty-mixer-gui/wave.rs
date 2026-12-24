@@ -3,12 +3,14 @@
 
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
-/// The quietest and loudest sample in each of a few thousand slices.
+use crate::look::{self, PLAYHEAD};
+
+/// The quietest and loudest sample in each of many slices.
 pub struct Peaks(Vec<[f32; 2]>);
 
 impl Peaks {
     pub fn of(samples: &[f32]) -> Peaks {
-        const SLICES: usize = 4000;
+        const SLICES: usize = 32_000;
         let per = samples.len().div_ceil(SLICES).max(1);
         Peaks(
             samples
@@ -19,7 +21,7 @@ impl Peaks {
     }
 
     /// The range over a fraction `a..b` of the track.
-    fn over(&self, a: f32, b: f32) -> [f32; 2] {
+    pub fn over(&self, a: f32, b: f32) -> [f32; 2] {
         let n = self.0.len();
         let first = ((a * n as f32) as usize).min(n.saturating_sub(1));
         let last = ((b * n as f32).ceil() as usize).clamp(first + 1, n.max(first + 1));
@@ -31,8 +33,6 @@ impl Peaks {
 pub struct Picked {
     /// A stretch dragged across, while dragging and when let go.
     pub dragged: Option<(f64, f64)>,
-    /// Let go after a drag.
-    pub done: bool,
     /// Clicked without dragging, at this time.
     pub clicked: Option<f64>,
 }
@@ -41,17 +41,19 @@ pub struct Picked {
 /// highlighted and the playhead at `playing`.
 pub fn show(
     ui: &mut egui::Ui,
-    peaks: &Peaks,
+    shape: &dyn Fn(f32, f32) -> [f32; 2],
     seconds: f64,
     chosen: Option<(f64, f64)>,
     playing: Option<f64>,
     height: f32,
+    color: Color32,
 ) -> Picked {
     let size = Vec2::new(ui.available_width().max(100.0), height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Waveform"));
     let visuals = ui.visuals();
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, visuals.extreme_bg_color);
+    painter.rect_filled(rect, 6.0, visuals.extreme_bg_color);
 
     let seconds = seconds.max(0.001);
     let x_of = |t: f64| rect.left() + (t / seconds).clamp(0.0, 1.0) as f32 * rect.width();
@@ -59,7 +61,10 @@ pub fn show(
 
     if let Some((a, b)) = chosen {
         let span = Rect::from_x_y_ranges(x_of(a)..=x_of(b), rect.y_range());
-        painter.rect_filled(span, 0.0, visuals.selection.bg_fill.gamma_multiply(0.45));
+        painter.rect_filled(span, 0.0, color.gamma_multiply(0.16));
+        for x in [x_of(a), x_of(b)] {
+            painter.vline(x, rect.y_range(), Stroke::new(1.5, color));
+        }
     }
 
     // A tick every 30 seconds, labelled each minute.
@@ -80,22 +85,24 @@ pub fn show(
         t += 30.0;
     }
 
-    let middle = rect.center().y;
-    let half = rect.height() / 2.0 - 2.0;
-    let wave = visuals.text_color().gamma_multiply(0.7);
+    // Clear of the times along the bottom.
+    let half = (rect.height() - 12.0) / 2.0 - 2.0;
+    let middle = rect.top() + 2.0 + half;
     let width = rect.width().max(1.0);
     for px in 0..rect.width() as usize {
         let (a, b) = (px as f32 / width, (px + 1) as f32 / width);
-        let [lo, hi] = peaks.over(a, b);
+        let [lo, hi] = shape(a, b);
         let x = rect.left() + px as f32 + 0.5;
         let top = middle - hi.clamp(-1.0, 1.0) * half;
         let bottom = (middle - lo.clamp(-1.0, 1.0) * half).max(top + 1.0);
+        let inside = chosen.is_none_or(|(a, b)| (x_of(a)..=x_of(b)).contains(&x));
+        let wave = if inside { color } else { look::RAISED };
         painter.line_segment([Pos2::new(x, top), Pos2::new(x, bottom)], Stroke::new(1.0, wave));
     }
 
     if let Some(t) = playing {
         let x = x_of(t);
-        painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(2.0, Color32::from_rgb(255, 140, 40)));
+        painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(2.0, PLAYHEAD));
     }
 
     let mut picked = Picked::default();
@@ -110,7 +117,6 @@ pub fn show(
     {
         let now = t_of(p.x);
         picked.dragged = Some((start.min(now), start.max(now)));
-        picked.done = response.drag_stopped();
     }
     if response.clicked()
         && let Some(p) = response.interact_pointer_pos()

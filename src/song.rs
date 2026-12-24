@@ -11,11 +11,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{audio, grid, key::Key, mix::{limit, rms_db}};
 
-#[derive(Clone, Deserialize)]
+/// What a song is split into, as the files are named.
+pub const STEMS: [&str; 4] = ["drums", "bass", "other", "vocals"];
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Beats {
     pub duration: f64,
     /// Every beat, in seconds.
@@ -24,10 +27,20 @@ pub struct Beats {
     pub downbeats: Vec<f64>,
 }
 
+/// Kept inside each saved piece, so it can be mixed in time and in key
+/// whatever the file is called and wherever it goes.
+#[derive(Serialize, Deserialize)]
+struct Note {
+    stem: String,
+    key: Key,
+    beats: Beats,
+}
+
 #[derive(Clone)]
 pub struct Song {
     pub name: String,
-    pub dir: PathBuf,
+    /// The sound of each stem. A saved piece loaded on its own has only one.
+    files: HashMap<&'static str, PathBuf>,
     pub beats: Beats,
     /// Beats with detection jitter removed; use these for timing.
     pub grid: Vec<f64>,
@@ -39,7 +52,11 @@ pub struct Song {
 
 impl Song {
     /// Load a song, splitting and analysing it first if that hasn't been done.
+    /// A piece saved by [`Song::save_pieces`] is used as it is.
     pub fn load(path: &Path, root: &Path) -> Result<Song> {
+        if let Some(piece) = Song::load_piece(path)? {
+            return Ok(piece);
+        }
         let bytes = fs::read(path).with_context(|| format!("can't open {}", path.display()))?;
         let mut hasher = DefaultHasher::new();
         bytes.hash(&mut hasher);
@@ -83,12 +100,10 @@ impl Song {
 
         let mut levels = HashMap::new();
         let mut tonal: Vec<f32> = Vec::new();
-        for stem in ["drums", "bass", "other", "vocals"] {
-            let samples = audio::read_stem(&dir.join(format!("{stem}.wav")))?;
-            let index = |t: f64| ((t * audio::RATE as f64) as usize * 2).min(samples.len());
-            let ends = beats.beats[1..].iter().copied().chain([beats.duration]);
-            let per_beat = beats.beats.iter().zip(ends);
-            levels.insert(stem, per_beat.map(|(a, b)| rms_db(&samples[index(*a)..index(b)])).collect());
+        let files = HashMap::from(STEMS.map(|stem| (stem, dir.join(format!("{stem}.wav")))));
+        for stem in STEMS {
+            let samples = audio::read_stem(&files[stem])?;
+            levels.insert(stem, beat_levels(&beats, &samples));
             match stem {
                 "bass" => tonal = samples,
                 "other" => tonal.iter_mut().zip(&samples).for_each(|(t, s)| *t += s),
@@ -100,10 +115,88 @@ impl Song {
             bpm: grid::bpm(&beats.beats),
             key: Key::detect(&tonal),
             name,
-            dir,
+            files,
             beats,
             levels,
         })
+    }
+
+    /// A saved piece on its own, or `None` if this file isn't one.
+    fn load_piece(path: &Path) -> Result<Option<Song>> {
+        let Some(note) = audio::read_note(path) else { return Ok(None) };
+        let Ok(Note { stem, key, beats }) = serde_json::from_str(&note) else { return Ok(None) };
+        let Some(stem) = STEMS.into_iter().find(|s| *s == stem) else { return Ok(None) };
+        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let samples = audio::read_stem(path)?;
+        // If it was trimmed since, the beats no longer fit: treat it as new.
+        let seconds = samples.len() as f64 / 2.0 / audio::RATE as f64;
+        if (seconds - beats.duration).abs() > 0.05 || beats.beats.len() < 32 {
+            return Ok(None);
+        }
+        let mut levels = HashMap::from(STEMS.map(|s| (s, vec![-120.0; beats.beats.len()])));
+        levels.insert(stem, beat_levels(&beats, &samples));
+        Ok(Some(Song {
+            grid: grid::smooth(&beats.beats),
+            bpm: grid::bpm(&beats.beats),
+            key,
+            name,
+            files: HashMap::from([(stem, path.to_path_buf())]),
+            beats,
+            levels,
+        }))
+    }
+
+    /// Save every piece this song was split into, as "<name> - drums.wav" and
+    /// so on, in a new folder called `name`.
+    pub fn save_pieces(&self, folder: &Path, name: &str) -> Result<PathBuf> {
+        let dir = folder.join(name);
+        if dir.exists() {
+            bail!("{} is already there; choose another name", dir.display());
+        }
+        fs::create_dir_all(&dir).with_context(|| format!("can't make {}", dir.display()))?;
+        self.write_pieces(&dir, name)?;
+        Ok(dir)
+    }
+
+    /// Save every piece into a folder that's already there.
+    pub fn write_pieces(&self, dir: &Path, name: &str) -> Result<()> {
+        for stem in STEMS {
+            let Some(file) = self.files.get(stem) else { continue };
+            let note = Note { stem: stem.into(), key: self.key, beats: self.beats.clone() };
+            audio::copy_with_note(file, &piece_file(dir, name, stem), &serde_json::to_string(&note)?)?;
+        }
+        Ok(())
+    }
+
+    /// Put a song back together from the pieces saved in `dir`, or `None` if
+    /// they aren't all there and unchanged.
+    pub fn from_pieces(dir: &Path, name: &str) -> Result<Option<Song>> {
+        let mut whole: Option<Song> = None;
+        for stem in STEMS {
+            let file = piece_file(dir, name, stem);
+            // The note is written last, so half-saved pieces don't have one.
+            let Some(piece) = file.is_file().then(|| Song::load_piece(&file)).transpose()?.flatten() else { return Ok(None) };
+            if !piece.has(stem) {
+                return Ok(None);
+            }
+            match &mut whole {
+                None => whole = Some(piece),
+                Some(song) => {
+                    song.files.extend(piece.files);
+                    song.levels.insert(stem, piece.levels[stem].clone());
+                }
+            }
+        }
+        Ok(whole.map(|song| Song { name: name.into(), ..song }))
+    }
+
+    pub fn has(&self, stem: &str) -> bool {
+        self.files.contains_key(stem)
+    }
+
+    /// Whether this is a whole song, not a saved piece on its own.
+    pub fn whole(&self) -> bool {
+        STEMS.iter().all(|s| self.has(s))
     }
 
     /// Whether someone is singing during each beat.
@@ -121,15 +214,38 @@ impl Song {
 
     /// The whole song without its voice, otherwise as it was recorded.
     pub fn instrumental(&self) -> Result<Vec<f32>> {
-        let mut out = self.stem("drums")?;
-        for part in ["bass", "other"] {
-            out.iter_mut().zip(self.stem(part)?).for_each(|(o, s)| *o += s);
+        self.only(&["drums", "bass", "other"])
+    }
+
+    /// The whole song with only these stems, as far as it has them.
+    pub fn only(&self, stems: &[&str]) -> Result<Vec<f32>> {
+        let mut out: Vec<f32> = Vec::new();
+        for stem in stems.iter().filter(|s| self.has(s)) {
+            let samples = self.stem(stem)?;
+            if out.is_empty() {
+                out = samples;
+            } else {
+                out.iter_mut().zip(samples).for_each(|(o, s)| *o += s);
+            }
         }
         limit(&mut out);
         Ok(out)
     }
 
     pub fn stem(&self, name: &str) -> Result<Vec<f32>> {
-        audio::read_stem(&self.dir.join(format!("{name}.wav")))
+        let file = self.files.get(name).with_context(|| format!("{} has no {name}", self.name))?;
+        audio::read_stem(file)
     }
+}
+
+/// Where [`Song::write_pieces`] puts a piece.
+pub fn piece_file(dir: &Path, name: &str, stem: &str) -> PathBuf {
+    dir.join(format!("{name} - {stem}.wav"))
+}
+
+/// Loudness during each beat, in dB.
+fn beat_levels(beats: &Beats, samples: &[f32]) -> Vec<f64> {
+    let index = |t: f64| ((t * audio::RATE as f64) as usize * 2).min(samples.len());
+    let ends = beats.beats[1..].iter().copied().chain([beats.duration]);
+    beats.beats.iter().zip(ends).map(|(a, b)| rms_db(&samples[index(*a)..index(b)])).collect()
 }

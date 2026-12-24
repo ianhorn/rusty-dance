@@ -7,6 +7,7 @@ pub mod audio;
 pub mod blend;
 pub mod grid;
 pub mod key;
+pub mod live;
 pub mod make;
 pub mod mix;
 pub mod piece;

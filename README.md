@@ -1,5 +1,6 @@
 # rusty-mixer
-A dance music routine compiler written in Rust.
+Removes the voice from songs, then joins, blends or mashes them up. Written in
+Rust.
 
 It does two things: takes the voice out of songs you've downloaded, and mixes
 songs together.
@@ -17,6 +18,18 @@ shouldn't be understandable; listen before relying on it.
 The first time a song is used, splitting it takes up to a minute or so on a
 good GPU. The result is kept in `.cache`, so after that everything takes seconds.
 
+**Keep the pieces:** to save the drums, bass, other (guitars, keys and the rest)
+and vocals as separate files:
+
+```
+cargo run -- pieces "song a.mp3"
+```
+
+They go in `pieces/song a/`, about 100 MB each for a five-minute song. Rename or
+move them as you like: the tempo, beats and key are stored inside each file, so
+they can be used in a piecemeal mix like any song, without splitting again. An
+audio editor may drop that information; the file is then treated as a new song.
+
 ## 2. Mix songs
 
 Give these the original downloads; the voice is removed automatically. Songs
@@ -27,6 +40,13 @@ nearest bar line so the beat carries on across joins.
 
 ```
 cargo run -- piece "a.mp3@0:00-0:40" "b.m4a@0:20-1:00" "a.mp3@1:36-" -o out/piece.mp3
+```
+
+Put `+` in front of a part to play it at the same time as the one before, such as
+one song's drums under another's bass:
+
+```
+cargo run -- piece "pieces/a/a - drums.wav@0:30-1:00" "+pieces/b/b - bass.wav@1:00-1:30"
 ```
 
 **Mashup:** layers the drums of one song under the tune of the other, then
@@ -52,26 +72,49 @@ cargo run -- blend "a.mp3" "b.m4a" -o out/blend.mp3
 
 ## The window
 
-Piecemeal, mashup and blend also work in a window, where you can hear songs and
-choose parts on their waveforms:
+For arranging songs by hand, there's a window with projects and a timeline, much
+like a video editor:
 
 ```
 cargo run --bin rusty-mixer-gui
 ```
 
-Add songs with **Add songs…** or by dropping them on the window (or name them
-after the command). Each one is split the first time, one at a time, and its
-tempo, key and length show when it's ready. Then:
+**Projects.** Create one, or open one you've worked on. Each is a folder, in
+`projects` unless you choose elsewhere, and changes are saved as you make them.
 
-- **Remove the voice:** press ▶ beside a song to hear it without the voice, and
-  **Save without voice…** to keep it as a file.
-- **Piecemeal:** add parts, drag across a song's waveform to choose each one,
-  and reorder them. Click a waveform to listen from there.
-- **Mashup:** tick the songs to layer and set the rounds.
-- **Blend:** choose two songs.
+**Media.** Import songs with the button, or drop them on the window. Each is
+copied into the project and split, and its drums, bass, other and vocals are
+saved beside it in the project's `Media` folder: about 450 MB for a five-minute
+song. Right-click a song and choose **Show its files** to see them.
 
-**Make** mixes it in the background. Play the result, click its waveform to
-jump about, and **Save…** it as MP3 or WAV.
+**Source.** Click a song, or one of its pieces, to see it here. Click the
+waveform to listen from there, or drag across it to mark the stretch to use.
+The buttons choose which pieces are included. The voice starts switched off.
+
+**Timeline.** Drag songs, pieces or marked stretches onto the tracks. Clips on
+different tracks play on top of each other. Dropping a clip on another covers
+what's underneath, and nothing else moves. Drag a clip's end to trim it.
+Select a clip to set its volume, fades and pieces. Each track has its own volume,
+mute (M) and solo (S). You can change things while the mix is playing.
+
+Everything keeps to whole bars; switch **Snap to bars** off to work in beats.
+The first song placed sets the project's tempo and key, and the rest are matched
+to it. With nothing selected, you can change the tempo at the right.
+
+**Auto mix** puts a mashup or a blend on the timeline as clips you can change.
+**Export** saves the mix as MP3 or WAV, or each track as a WAV.
+
+| Key | |
+|---|---|
+| Space | Play or stop |
+| S | Split at the playhead |
+| C, V | Razor, select |
+| Ctrl+Z, Ctrl+Y | Undo, redo |
+| Ctrl+X, Ctrl+C, Ctrl+V, Ctrl+D | Cut, copy, paste, duplicate |
+| Delete, Shift+Delete | Delete, delete and close the gap |
+| Alt while dragging | Leave a copy behind |
+| Home, End, arrows | Move the playhead |
+| Ctrl+wheel | Zoom |
 
 ## Extra: gymnastics floor music
 
@@ -117,3 +160,6 @@ uv pip install --python .tools/venv/Scripts/python.exe demucs==4.0.1 beat-this==
 3. `src/warp.rs` bends each part so every beat lands on the grid, following
    tempo drift, and shifts its pitch to suit the other songs.
 4. `src/mix.rs` balances the levels, crossfades and limits the result.
+
+The window prepares each clip with `src/warp.rs` in the background, and
+`src/live.rs` mixes them as they play.
